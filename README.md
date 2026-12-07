@@ -12,8 +12,7 @@ See [docs/next-steps.md](docs/next-steps.md) for why we need it.
 ## Requirements
 
 - Python 3.8 or newer. It uses only the standard library, so there is nothing to `pip install`.
-- The [CodeQL CLI](https://github.com/github/codeql-cli-binaries). The one bundled
-  with the VS Code CodeQL extension works.
+- The [CodeQL CLI](https://github.com/github/codeql-cli-binaries). One comes bundled with the VS Code CodeQL extension. 
 - A checkout of the UntrustIDE repo. It is **not** included here. Its `ql/` folder
   provides the `codeql/javascript-all` library, so you don't need to download any packs.
 
@@ -35,8 +34,7 @@ such as `clipboard-addon/`.
 
 ### Pointing the tool at CodeQL
 
-A shell `alias codeql=...` **does not work** here, because aliases only exist in
-your interactive shell and are invisible to the processes this tool starts. Pick one:
+A shell `alias codeql=...` **does not work**, instead Pick one:
 
 ```bash
 # 1. pass it each time
