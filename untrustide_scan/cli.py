@@ -42,9 +42,17 @@ ST_NO_JS = "no_js"
 ST_OK = "ok"              # sources extracted, ready for `build`
 ST_DB_OK = "db_ok"        # database ready, ready for `query`
 ST_DB_FAILED = "db_failed"
+ST_FILTERED = "filtered"  # left out by a scrape filter (--skip-bundled)
 
-# Statuses for which `scrape` has nothing left to do.
+# Statuses for which `scrape` has nothing left to do.  Filtered entries are
+# checked again, so a later scrape without the filter can take them.
 SCRAPE_DONE = {ST_OK, ST_NO_JS, ST_DB_OK, ST_DB_FAILED}
+# Statuses of extensions that can be (or have been) analyzed.
+ANALYZABLE = {ST_OK, ST_DB_OK, ST_DB_FAILED}
+
+# With --skip-bundled, look at no more than this many candidates per wanted
+# extension before giving up.
+CANDIDATES_PER_WANTED = 10
 
 # Next to each query outcome: the fingerprint of the query that produced it.
 QUERY_HASH_SUFFIX = ".qhash"
@@ -153,43 +161,79 @@ def cmd_scrape(args):
     work = Work(args.work_dir)
     if args.delay is not None:
         mp.REQUEST_DELAY = args.delay
-    log("Searching the Marketplace for %d extension(s) (sort=%s%s%s)..."
+    log("Searching the Marketplace for %d extension(s) (sort=%s%s%s%s%s)..."
         % (args.count, args.sort,
            ", query=%r" % args.query if args.query else "",
-           ", category=%r" % args.category if args.category else ""))
-    try:
-        found = mp.search_extensions(args.count, query=args.query,
-                                     sort_by=args.sort, category=args.category)
-    except Exception as e:  # noqa: BLE001
-        warn("search failed: %s" % short_error(e))
-        return 1
-    log("Found %d extension(s)." % len(found))
+           ", category=%r" % args.category if args.category else "",
+           ", max installs %d" % args.max_installs if args.max_installs is not None else "",
+           ", not bundled" if args.skip_bundled else ""))
+    search = dict(query=args.query, sort_by=args.sort, category=args.category,
+                  max_installs=args.max_installs)
+    if args.skip_bundled:
+        # Bundling is only known after download, so keep going through the
+        # search results until --count extensions pass the filter.
+        candidates, total = mp.iter_extensions(**search), None
+        limit = args.count * CANDIDATES_PER_WANTED
+    else:
+        try:
+            found = mp.search_extensions(args.count, **search)
+        except Exception as e:  # noqa: BLE001
+            warn("search failed: %s" % short_error(e))
+            return 1
+        log("Found %d extension(s)." % len(found))
+        candidates, total, limit = found, len(found), len(found)
 
     exts = work.load()
     existing = {work.key(e): e for e in exts}
-    n = len(found)
     counts = {}
-    for i, ext in enumerate(found, 1):
+    seen = kept = 0
+    it = iter(candidates)
+    while seen < limit and (total is not None or kept < args.count):
+        try:
+            ext = next(it)
+        except StopIteration:
+            break
+        except Exception as e:  # noqa: BLE001
+            warn("search failed: %s" % short_error(e))
+            if not seen:
+                return 1
+            break
+        seen += 1
         key = work.key(ext)
-        prefix = "[%d/%d] %s@%s:" % (i, n, ext["extension_id"], ext["version"])
+        prefix = ("[%d/%d] %s@%s:" % (seen, total, ext["extension_id"], ext["version"])
+                  if total is not None else
+                  "[%d, %d/%d kept] %s@%s:" % (seen, kept, args.count,
+                                               ext["extension_id"], ext["version"]))
         old = existing.get(key)
         if old and old.get("status") in SCRAPE_DONE:
             # Keep the old row (and its build status) but refresh metadata.
             for col in ("display_name", "install_count", "last_updated", "vsix_url"):
                 old[col] = ext.get(col, old.get(col, ""))
-            log("%s already scraped (%s), skipping" % (prefix, old["status"]))
-            counts[old["status"]] = counts.get(old["status"], 0) + 1
+            status = old["status"]
+            reason = (mp.bundled_reason(old["source_dir"])
+                      if args.skip_bundled and old.get("source_dir") else "")
+            if reason:
+                log("%s already scraped (%s) but %s; not counted" % (prefix, status, reason))
+            else:
+                log("%s already scraped (%s), skipping" % (prefix, status))
+                kept += status in ANALYZABLE
+            counts[status] = counts.get(status, 0) + 1
             continue
         entry = merge_entry(exts, dict(ext, source_dir="", status="", db_dir="", error=""))
-        scrape_one(work, entry, prefix)
+        scrape_one(work, entry, prefix, skip_bundled=args.skip_bundled)
         counts[entry["status"]] = counts.get(entry["status"], 0) + 1
+        kept += entry["status"] in ANALYZABLE
         work.save(exts)
     work.save(exts)
+    if args.skip_bundled:
+        log("Kept %d of %d candidate(s)%s." % (
+            kept, seen, "" if kept >= args.count else
+            " (fewer than --count: search exhausted or %d candidates checked)" % limit))
     log("Scrape done: %s. Manifest: %s" % (_fmt_counts(counts), work.manifest))
     return 0
 
 
-def scrape_one(work, entry, prefix):
+def scrape_one(work, entry, prefix, skip_bundled=False):
     """Download, extract and JS-filter one extension; sets entry status."""
     key = work.key(entry)
     try:
@@ -211,6 +255,12 @@ def scrape_one(work, entry, prefix):
         entry["status"] = ST_NO_JS
         log("%s no JavaScript/TypeScript files, skipping" % prefix)
         return
+    if skip_bundled:
+        reason = mp.bundled_reason(src)
+        if reason:
+            entry["status"], entry["error"] = ST_FILTERED, reason
+            log("%s %s, skipping (--skip-bundled)" % (prefix, reason))
+            return
     entry["status"], entry["error"] = ST_OK, ""
     log("%s ok" % prefix)
 
@@ -450,8 +500,8 @@ def preflight(codeql, queries, rels, additional):
     """Type-check all queries once.  Returns the set of resolved paths of
     queries that do not compile; those are recorded as failed instead of
     being run against every database."""
-    log("Checking that %d quer%s compile..."
-        % (len(queries), "y" if len(queries) == 1 else "ies"))
+    log("Checking that %d quer%s..."
+        % (len(queries), "y compiles" if len(queries) == 1 else "ies compile"))
     try:
         failed, text = cq.check_queries(codeql, queries, additional_packs=additional)
     except cq.CodeQLError as e:
@@ -575,14 +625,21 @@ def query_one(work, entry, prefix, codeql, queries, rels, args, additional,
 
 
 def write_reports(work, exts, rels, quiet=False):
+    """Rebuild the reports from everything under raw/: every query with
+    results or failures gets a column, not only the ones run this time
+    (e.g. with --queries)."""
     rows, counts = res.collect(work.raw, work.results / "results.csv")
+    failures = res.collect_failures(work.raw)
     path_totals = {}
     for r in rows:
         path_totals[r["query"]] = path_totals.get(r["query"], 0) + r["path_count"]
+    queries = set(rels)
+    for per_ext in list(counts.values()) + list(failures.values()):
+        queries.update(per_ext)
     res.summarize(counts, work.results / "summary.csv",
                   work.results / "query_totals.csv",
-                  manifest_rows=exts, queries=rels,
-                  failures=res.collect_failures(work.raw), path_totals=path_totals)
+                  manifest_rows=exts, queries=sorted(queries),
+                  failures=failures, path_totals=path_totals)
     if quiet:
         return
     log("Wrote %d result row(s) to %s" % (len(rows), work.results / "results.csv"))
@@ -638,6 +695,14 @@ def build_parser():
                    help="sort order (default: installs)")
     g.add_argument("--category", metavar="C",
                    help='Marketplace category, e.g. "Programming Languages"')
+    g.add_argument("--max-installs", type=int, metavar="N",
+                   help="leave out extensions with more than N installs, e.g. "
+                        "to skip the big first-party ones (default: no limit)")
+    g.add_argument("--skip-bundled", action="store_true",
+                   help="leave out extensions whose main code is bundled "
+                        "(webpack/esbuild) or minified, which the queries "
+                        "mostly cannot see into; search further until "
+                        "--count extensions are kept")
     g.add_argument("--delay", type=float, metavar="SEC",
                    help="pause between HTTP requests (default: %.1f)" % mp.REQUEST_DELAY)
 

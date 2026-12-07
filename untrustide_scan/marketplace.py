@@ -8,8 +8,10 @@ one the VS Code client uses:
 
 import csv
 import gzip
+import itertools
 import json
 import os
+import re
 import shutil
 import tempfile
 import time
@@ -44,6 +46,8 @@ SORT_BY = {
 # callers, e.g. ``marketplace.REQUEST_DELAY = 0`` in tests.
 REQUEST_DELAY = 1.0
 MAX_RETRIES = 4
+# Safety limit for paging when results are filtered (100 pages of 100).
+MAX_PAGES = 100
 BACKOFF_BASE = 2.0  # seconds; doubles after every retry
 
 MANIFEST_COLUMNS = [
@@ -183,16 +187,12 @@ def _query_page(body, timeout=60, delay=None):
         return json.loads(resp.read().decode("utf-8"))
 
 
-def search_extensions(count, query=None, sort_by="installs", page_size=100,
-                      category=None, delay=None):
-    """Search the marketplace and return up to ``count`` extension dicts."""
-    if count <= 0:
-        return []
-    page_size = max(1, min(page_size, count))
-    found = []
+def iter_extensions(query=None, sort_by="installs", page_size=100, category=None,
+                    delay=None, max_installs=None, max_pages=MAX_PAGES):
+    """Yield extension dicts page by page, skipping any with more than
+    ``max_installs`` installs.  Stops after ``max_pages`` pages."""
     seen = set()
-    page = 1
-    while len(found) < count:
+    for page in range(1, max_pages + 1):
         body = _build_query_body(page, page_size, sort_by, query, category)
         raw_exts = _parse_response(_query_page(body, delay=delay))
         for raw in raw_exts:
@@ -200,13 +200,24 @@ def search_extensions(count, query=None, sort_by="installs", page_size=100,
             if ext["extension_id"] in seen:
                 continue
             seen.add(ext["extension_id"])
-            found.append(ext)
-            if len(found) >= count:
-                break
+            if max_installs is not None and ext["install_count"] > max_installs:
+                continue
+            yield ext
         if len(raw_exts) < page_size:
-            break  # no more results
-        page += 1
-    return found
+            return  # no more results
+
+
+def search_extensions(count, query=None, sort_by="installs", page_size=100,
+                      category=None, delay=None, max_installs=None):
+    """Search the marketplace and return up to ``count`` extension dicts,
+    leaving out any with more than ``max_installs`` installs."""
+    if count <= 0:
+        return []
+    if max_installs is None:
+        page_size = max(1, min(page_size, count))
+    return list(itertools.islice(
+        iter_extensions(query, sort_by, page_size, category, delay, max_installs),
+        count))
 
 
 # --------------------------------------------------------------------------
@@ -312,6 +323,99 @@ def filter_has_js(source_dir):
             if f.lower().endswith(JS_EXTENSIONS):
                 return True
     return False
+
+
+# Bundler runtime helpers: webpack's module registry (including the
+# ``e.exports=require("vscode")`` entries it makes for externals) and esbuild.
+_BUNDLER_RE = re.compile(
+    r"__webpack_require__|__webpack_modules__|webpackBootstrap"
+    r"|exports\s*=\s*require\(\s*[\"']vscode[\"']\s*\)"
+    r"|__toCommonJS\(|__toESM\(|__commonJS\(")
+_RELATIVE_REQUIRE_RE = re.compile(r"require\(\s*[\"'](\.{1,2}/[^\"']+)[\"']\s*\)")
+MINIFIED_MIN_BYTES = 100 * 1024
+MINIFIED_AVG_LINE = 500
+STUB_MAX_BYTES = 10 * 1024
+
+
+def _resolve_js(path):
+    for cand in (path, path + ".js", path + ".cjs", path + ".mjs",
+                 os.path.join(path, "index.js")):
+        if os.path.isfile(cand):
+            return cand
+    return None
+
+
+def bundled_reason(source_dir):
+    """Why the extension's code looks bundled or minified, or ``""``.
+
+    Looks at the ``main`` (else ``browser``) file from package.json, and,
+    when that is a small stub, at the files it directly ``require``s.  A
+    file counts as bundled if it contains webpack/esbuild runtime helpers,
+    or as minified if it is over 100 KB with an average line over 500
+    characters.  Webview bundles shipped next to the main code are ignored.
+    """
+    try:
+        with open(os.path.join(source_dir, "package.json"), encoding="utf-8") as f:
+            pkg = json.load(f)
+    except (OSError, ValueError):
+        return ""
+    main = pkg.get("main") or pkg.get("browser") if isinstance(pkg, dict) else None
+    if not isinstance(main, str):
+        return ""
+    entry = _resolve_js(os.path.normpath(os.path.join(source_dir, main)))
+    if not entry:
+        return ""
+    todo, checked = [entry], set()
+    while todo:
+        path = todo.pop(0)
+        if path in checked:
+            continue
+        checked.add(path)
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                text = f.read()
+        except OSError:
+            continue
+        rel = os.path.relpath(path, source_dir)
+        if _BUNDLER_RE.search(text):
+            return "bundled (webpack/esbuild runtime in %s)" % rel
+        lines = text.count("\n") + 1
+        if len(text) >= MINIFIED_MIN_BYTES and len(text) / lines >= MINIFIED_AVG_LINE:
+            return "minified (%s: %d KB, %d chars/line)" % (rel, len(text) // 1024,
+                                                            len(text) // lines)
+        if path == entry and len(text) <= STUB_MAX_BYTES:
+            # A small entry file that only loads the real code: follow it.
+            for target in _RELATIVE_REQUIRE_RE.findall(text):
+                resolved = _resolve_js(os.path.normpath(
+                    os.path.join(os.path.dirname(path), target)))
+                if resolved:
+                    todo.append(resolved)
+            if not todo:
+                # Loaded some other way (e.g. eval("require")(name)): check
+                # the largest script next to it instead.
+                sibling = _largest_js(os.path.dirname(path), exclude=path)
+                if sibling:
+                    todo.append(sibling)
+    return ""
+
+
+def _largest_js(directory, exclude=None):
+    best, best_size = None, -1
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        return None
+    for name in names:
+        path = os.path.join(directory, name)
+        if path == exclude or not name.endswith((".js", ".cjs", ".mjs")):
+            continue
+        try:
+            size = os.path.getsize(path)
+        except OSError:
+            continue
+        if os.path.isfile(path) and size > best_size:
+            best, best_size = path, size
+    return best
 
 
 # --------------------------------------------------------------------------
