@@ -17,6 +17,7 @@ If JSON decoding fails we fall back to plain ``--format=csv`` output (no
 """
 
 import csv
+import hashlib
 import json
 import os
 import re
@@ -322,6 +323,34 @@ def query_slug(query_relpath_str):
 def slug_to_query(slug):
     """Inverse of ``query_slug``."""
     return slug.replace(SLUG_SEP, "/") + ".ql"
+
+
+def query_fingerprint(query_path, queries_root=None):
+    """Hash of a query and the ``.qll`` files it can import from its own
+    folder and the folders above it, up to ``queries_root``.
+
+    Stored next to each result, so that a changed query (or one of its local
+    libraries) is re-run instead of keeping stale results.  The CodeQL
+    standard library is not included.
+    """
+    query_path = Path(query_path).resolve()
+    root = Path(queries_root).resolve() if queries_root else query_path.parent
+    files = [query_path]
+    d = query_path.parent
+    while True:
+        files += sorted(d.glob("*.qll"))
+        if d == root or root not in d.parents:
+            break
+        d = d.parent
+    h = hashlib.sha256()
+    for f in files:
+        h.update(f.name.encode("utf-8") + b"\0")
+        try:
+            h.update(f.read_bytes())
+        except OSError:
+            pass
+        h.update(b"\0")
+    return h.hexdigest()
 
 
 def install_packs(codeql, queries_dir, timeout=None):

@@ -14,8 +14,24 @@ See [docs/next-steps.md](docs/next-steps.md) for why we need it.
 - Python 3.8 or newer. It uses only the standard library, so there is nothing to `pip install`.
 - The [CodeQL CLI](https://github.com/github/codeql-cli-binaries). The one bundled
   with the VS Code CodeQL extension works.
-- The UntrustIDE repo in `./UntrustIDE`. Its `ql/` folder provides the
-  `codeql/javascript-all` library, so you don't need to download any packs.
+- A checkout of the UntrustIDE repo. It is **not** included here. Its `ql/` folder
+  provides the `codeql/javascript-all` library, so you don't need to download any packs.
+
+### Pointing the tool at UntrustIDE
+
+The tool looks for UntrustIDE in this order:
+
+1. `--untrustide-dir DIR`
+2. the `UNTRUSTIDE_DIR` environment variable
+3. a folder named `UntrustIDE` next to this repo, for example
+   `~/src/vsc-ext-scan` and `~/src/UntrustIDE`
+
+```bash
+export UNTRUSTIDE_DIR=/path/to/UntrustIDE
+```
+
+Every `.ql` file under its `queries/` folder runs, including folders added later,
+such as `clipboard-addon/`.
 
 ### Pointing the tool at CodeQL
 
@@ -67,7 +83,7 @@ python3 -m untrustide_scan query  --work-dir work-terminal
 python3 -m untrustide_scan scrape --count 100 --category "Programming Languages" --sort rating
 
 # Run on the sample databases that come with UntrustIDE
-for db in UntrustIDE/sample-data/*/; do
+for db in "$UNTRUSTIDE_DIR"/sample-data/*/; do
   python3 -m untrustide_scan local --work-dir work-samples --db "$db"
 done
 python3 -m untrustide_scan query --work-dir work-samples
@@ -77,7 +93,7 @@ python3 -m untrustide_scan local --source path/to/my-test-ext --name test.malici
 python3 -m untrustide_scan build && python3 -m untrustide_scan query
 
 # Try one or two queries only
-python3 -m untrustide_scan query --queries UntrustIDE/queries/terminal-addon/terminal-sendText.ql
+python3 -m untrustide_scan query --queries "$UNTRUSTIDE_DIR"/queries/terminal-addon/terminal-sendText.ql
 ```
 
 Useful options:
@@ -103,7 +119,9 @@ Useful options:
   hours again.
 - `--no-preflight`: don't type-check the queries before running them.
 - `--keep-bqrs`: keep CodeQL's raw `.bqrs` result files.
-- `--untrustide-dir DIR`: the UntrustIDE repo root (or set `$UNTRUSTIDE_DIR`). The default query folders are `queries/dataflow`, `queries/source-and-sink`, `queries/terminal-addon` and `queries/envVar-addons`.
+- `--untrustide-dir DIR`: the UntrustIDE repo root (see above). By default, every
+  query under its `queries/` folder runs. On each database, `source-and-sink`,
+  `terminal-addon` and `envVar-addons` run first, then `dataflow`, then any other folder.
 
 ### Resuming and failures
 
@@ -156,6 +174,13 @@ work/
 Query names in the outputs are paths relative to `UntrustIDE/queries`, for example
 `dataflow/config-to-shell.ql`.
 
+Next to every outcome, `raw/<ext>/<query>.qhash` stores a fingerprint of the query
+and of the `.qll` files in its folder and the folders above it. When a query or one
+of those libraries changes, the next `query` run runs it again on every database.
+Results from before fingerprints existed are kept. Use `--rerun` for those if the
+query has changed since. Changes to the CodeQL standard library in `ql/` aren't
+tracked.
+
 **`manifest.csv`** has one row per extension: `extension_id, publisher, name,
 display_name, version, install_count, last_updated, vsix_url, source_dir, status,
 db_dir, error`. The `status` column is one of:
@@ -192,8 +217,8 @@ extensions has really only been run on the small ones.
 
 ## Adding new queries
 
-1. Put a `.ql` file in one of the default folders under `UntrustIDE/queries/`,
-   for example `UntrustIDE/queries/terminal-addon/my-query.ql`. Shared code
+1. Put a `.ql` file anywhere under `UntrustIDE/queries/`, for example
+   `UntrustIDE/queries/terminal-addon/my-query.ql`. Shared code
    goes in a `.qll` file next to it, and `.qll` files are never run as queries.
    `example.ql` is skipped as well.
 2. Start the file with `import javascript`. Because the file sits inside the
@@ -202,12 +227,12 @@ extensions has really only been run on the small ones.
    then a message string. For example: `select call, "terminal.sendText call"`.
    Path queries such as `select sink.getNode(), source, sink, "Flow from $@", source.getNode(), "here"`
    work too, because the `$@` placeholders get filled in from the later string columns.
-4. Run `python3 -m untrustide_scan query`. Only the new query runs, since the
-   existing results are reused. The summary gets a new column for it.
+4. Run `python3 -m untrustide_scan query`. Only the new query runs (plus any you
+   edited), since the existing results are reused. The summary gets a new column for it.
 
-To use a folder that isn't a default, run
-`--queries UntrustIDE/queries/my-folder UntrustIDE/queries/dataflow ...`. When
-you pass `--queries`, only those queries run, and folders are searched
+To run only some queries, use
+`--queries "$UNTRUSTIDE_DIR"/queries/my-folder "$UNTRUSTIDE_DIR"/queries/dataflow ...`.
+When you pass `--queries`, only those queries run, and folders are searched
 recursively.
 
 ## Tests

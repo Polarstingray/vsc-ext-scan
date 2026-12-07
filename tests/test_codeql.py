@@ -310,5 +310,36 @@ class CheckQueriesTests(unittest.TestCase):
         self.assertIsNone(failed)
 
 
+class FingerprintTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name) / "queries"
+        (self.root / "a" / "sub").mkdir(parents=True)
+        (self.root / "b").mkdir()
+        self.q = self.root / "a" / "sub" / "q.ql"
+        self.q.write_text("import Lib select 1")
+        (self.root / "a" / "Lib.qll").write_text("v1")
+        (self.root / "b" / "Other.qll").write_text("v1")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_tracks_query_and_libraries_above_it(self):
+        fp = cq.query_fingerprint(self.q, self.root)
+        self.assertEqual(fp, cq.query_fingerprint(self.q, self.root))
+        (self.root / "b" / "Other.qll").write_text("v2")  # unrelated folder
+        self.assertEqual(fp, cq.query_fingerprint(self.q, self.root))
+        (self.root / "a" / "Lib.qll").write_text("v2")
+        fp2 = cq.query_fingerprint(self.q, self.root)
+        self.assertNotEqual(fp, fp2)
+        self.q.write_text("import Lib select 2")
+        self.assertNotEqual(fp2, cq.query_fingerprint(self.q, self.root))
+
+    def test_without_root(self):
+        fp = cq.query_fingerprint(self.q)
+        (self.root / "a" / "Lib.qll").write_text("v2")  # above the query's folder
+        self.assertEqual(fp, cq.query_fingerprint(self.q))
+
+
 if __name__ == "__main__":
     unittest.main()

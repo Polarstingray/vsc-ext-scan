@@ -46,15 +46,18 @@ ST_DB_FAILED = "db_failed"
 # Statuses for which `scrape` has nothing left to do.
 SCRAPE_DONE = {ST_OK, ST_NO_JS, ST_DB_OK, ST_DB_FAILED}
 
-QUERY_SUBDIRS = ["dataflow", "source-and-sink", "terminal-addon", "envVar-addons"]
+# Next to each query outcome: the fingerprint of the query that produced it.
+QUERY_HASH_SUFFIX = ".qhash"
 
 # Order in which query folders are run on each database: cheap source/sink
 # listings first, whole-program taint tracking last, so that the per-database
 # timeout budget (--max-timeouts) mostly cuts the expensive tail.
 QUERY_RUN_ORDER = ["source-and-sink", "terminal-addon", "envVar-addons", "dataflow"]
 
-# The UntrustIDE repo is expected next to this package (repo root/UntrustIDE).
-DEFAULT_UNTRUSTIDE_DIR = Path(__file__).resolve().parent.parent / "UntrustIDE"
+# UntrustIDE is not shipped with this tool.  Unless --untrustide-dir or
+# $UNTRUSTIDE_DIR says otherwise, it is expected next to this repo
+# (<parent>/vsc-ext-scan and <parent>/UntrustIDE).
+DEFAULT_UNTRUSTIDE_DIR = Path(__file__).resolve().parent.parent.parent / "UntrustIDE"
 
 
 # --------------------------------------------------------------------------
@@ -367,20 +370,32 @@ def _create_database(codeql, src, db_dir, args, threads):
 # --------------------------------------------------------------------------
 
 def resolve_queries(args):
-    """Return ``(queries_root, [query paths])`` from the CLI options."""
-    root = Path(args.untrustide_dir or os.environ.get("UNTRUSTIDE_DIR")
-                or DEFAULT_UNTRUSTIDE_DIR).expanduser().resolve()
-    queries_root = root / "queries"
-    if args.queries:
-        paths = args.queries
+    """Return ``(queries_root, [query paths])`` from the CLI options.
+
+    The UntrustIDE repo is taken from --untrustide-dir, then $UNTRUSTIDE_DIR,
+    then DEFAULT_UNTRUSTIDE_DIR.  Without --queries every ``.ql`` under its
+    ``queries/`` folder is run.  With --queries and no repo found, the
+    ``queries`` folder above the first given path (if any) names the queries.
+    """
+    if args.untrustide_dir:
+        source, root = "--untrustide-dir", args.untrustide_dir
+    elif os.environ.get("UNTRUSTIDE_DIR"):
+        source, root = "$UNTRUSTIDE_DIR", os.environ["UNTRUSTIDE_DIR"]
     else:
-        paths = [queries_root / d for d in QUERY_SUBDIRS
-                 if (queries_root / d).is_dir()]
-        if not paths:
-            raise FileNotFoundError(
-                "no UntrustIDE query directories found under %s; pass "
-                "--untrustide-dir or --queries" % queries_root)
-    return queries_root, cq.discover_queries(paths)
+        source, root = "default", DEFAULT_UNTRUSTIDE_DIR
+    queries_root = Path(root).expanduser().resolve() / "queries"
+    if args.queries:
+        if not queries_root.is_dir() and source == "default":
+            first = Path(args.queries[0]).expanduser().resolve()
+            queries_root = next((d for d in [first] + list(first.parents)
+                                 if d.name == "queries"), None)
+        return queries_root, cq.discover_queries(args.queries)
+    if not queries_root.is_dir():
+        raise FileNotFoundError(
+            "no UntrustIDE queries directory at %s (%s). Clone UntrustIDE "
+            "next to this repo, pass --untrustide-dir DIR or set "
+            "$UNTRUSTIDE_DIR." % (queries_root, source))
+    return queries_root, cq.discover_queries(queries_root)
 
 
 def cmd_query(args, codeql=None):
@@ -394,6 +409,8 @@ def cmd_query(args, codeql=None):
         warn("no .ql queries found")
         return 1
     rels = [cq.query_relpath(q, queries_root) for q in queries]
+    if queries_root:
+        log("Queries from %s" % queries_root)
     exts = work.load()
     todo = [e for e in exts if e.get("status") == ST_DB_OK]
     log("%d quer%s, %d database(s) to analyze."
@@ -412,6 +429,7 @@ def cmd_query(args, codeql=None):
         additional = args.additional_packs
         broken = set() if args.no_preflight else preflight(codeql, queries, rels,
                                                            additional)
+        fingerprints = [cq.query_fingerprint(q, queries_root) for q in queries]
         # Smallest databases first: an interrupted run still covers the most
         # extensions, and expensive outliers come last.
         todo.sort(key=lambda e: _dir_size(work.db_dir(e)))
@@ -419,7 +437,7 @@ def cmd_query(args, codeql=None):
         for i, entry in enumerate(todo, 1):
             prefix = "[%d/%d] %s:" % (i, n, work.key(entry))
             query_one(work, entry, prefix, codeql, queries, rels, args, additional,
-                      broken)
+                      broken, fingerprints)
             # Keep the reports current so a long run can be inspected (and a
             # crash late in it still leaves usable CSVs).
             write_reports(work, exts, rels, quiet=True)
@@ -472,14 +490,16 @@ def _run_order(rels):
 
 
 def query_one(work, entry, prefix, codeql, queries, rels, args, additional,
-              broken=frozenset()):
+              broken=frozenset(), fingerprints=None):
     """Run every query against one database; failures become .failed markers.
 
     Queries in ``broken`` (resolved paths that failed the compile check) are
     not run.  Queries that timed out, or were skipped for the timeout budget,
     in an earlier run are not retried unless --retry-timeouts or --rerun.
     After --max-timeouts timeouts on this database the remaining queries are
-    skipped.
+    skipped.  ``fingerprints`` (from ``codeql.query_fingerprint``) are stored
+    next to each outcome; a query whose fingerprint changed is run again.
+    Outcomes recorded before fingerprints existed are kept.
     """
     db_dir = work.db_dir(entry)
     raw = work.raw / work.key(entry)
@@ -494,16 +514,24 @@ def query_one(work, entry, prefix, codeql, queries, rels, args, additional,
         bqrs = raw / (slug + ".bqrs")
         marker = raw / (slug + res.FAILED_MARKER_SUFFIX)
         qlog = raw / (slug + ".log")
-        if out_csv.is_file() and not args.rerun:
+        qhash = raw / (slug + QUERY_HASH_SUFFIX)
+        fingerprint = fingerprints[j] if fingerprints else None
+        changed = (fingerprint is not None and qhash.is_file()
+                   and qhash.read_text(encoding="utf-8").strip() != fingerprint)
+        if changed and (out_csv.is_file() or marker.is_file()):
+            log("%s %s changed since its last run; running it again" % (prefix, rel))
+        if out_csv.is_file() and not (args.rerun or changed):
             skipped += 1
             continue
-        if (marker.is_file() and not (args.rerun or args.retry_timeouts)
+        if (marker.is_file() and not (args.rerun or args.retry_timeouts or changed)
                 and res.read_failure_reason(marker) in (cq.FAIL_TIMEOUT, cq.FAIL_SKIPPED)):
             skipped += 1
             continue
-        for p in (out_csv, marker, qlog):
+        for p in (out_csv, marker, qlog, qhash):
             if p.exists():
                 p.unlink()
+        if fingerprint:
+            qhash.write_text(fingerprint + "\n", encoding="utf-8")
         if str(Path(q).resolve()) in broken:
             failed += 1
             res.write_failure_marker(marker, cq.FAIL_COMPILE,
@@ -629,9 +657,9 @@ def build_parser():
     query_opts = argparse.ArgumentParser(add_help=False)
     g = query_opts.add_argument_group("query options")
     g.add_argument("--untrustide-dir", metavar="DIR",
-                   help="UntrustIDE repo root; queries are taken from its "
-                        "queries/{%s} (default: $UNTRUSTIDE_DIR or %s)"
-                        % (",".join(QUERY_SUBDIRS), DEFAULT_UNTRUSTIDE_DIR))
+                   help="UntrustIDE repo root; every query under its queries/ "
+                        "folder is run (default: $UNTRUSTIDE_DIR, else %s)"
+                        % DEFAULT_UNTRUSTIDE_DIR)
     g.add_argument("--queries", nargs="+", metavar="PATH",
                    help="query files/directories to run instead of the defaults "
                         "(*.ql found recursively; *.qll and example.ql skipped)")
