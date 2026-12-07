@@ -80,6 +80,11 @@ python3 -m untrustide_scan query  --work-dir work-terminal
 # Only one category, sorted by rating
 python3 -m untrustide_scan scrape --count 100 --category "Programming Languages" --sort rating
 
+# Mid-popularity extensions whose code the queries can actually see
+# (unbundled, not minified), searching on an attack surface
+python3 -m untrustide_scan scrape --count 50 --query "terminal" --max-installs 500000 \
+    --skip-bundled --work-dir work-terminal
+
 # Run on the sample databases that come with UntrustIDE
 for db in "$UNTRUSTIDE_DIR"/sample-data/*/; do
   python3 -m untrustide_scan local --work-dir work-samples --db "$db"
@@ -98,6 +103,19 @@ Useful options:
 
 - `--work-dir DIR`: where everything is stored. The default is `./work`.
 - `--sort installs|rating|updated|name`, `--query TEXT`, `--category C`: control the Marketplace search.
+- `--max-installs N`: leave out extensions with more than N installs, such as the big
+  first-party ones at the top of the install ranking. The search pages further down
+  until it has `--count` extensions.
+- `--skip-bundled`: leave out extensions whose main code is bundled or minified, and
+  mark them `filtered`. This applies to webpack/esbuild bundles and single minified
+  files. The queries mostly can't see into this kind of code: they find the `vscode`
+  API through `require("vscode")`, which bundlers replace, and large bundles also hit
+  the query timeouts. The check reads the `main` file from `package.json` (following
+  it when it's a small loader) and ignores webview scripts. Because bundling is only
+  known after download, the scrape keeps going through the search results until
+  `--count` extensions pass, checking at most 10 × `--count` candidates. The filter
+  applies to newly scraped extensions only. A later scrape without the flag takes
+  `filtered` ones back in.
 - `--threads N`: passed to CodeQL. The default, `0`, uses one thread per core.
 - `--timeout SEC`: time limit for each database build. `--query-timeout SEC` sets the limit for each query on each database. Both default to 1800, and `0` turns the limit off.
 - `--ram MB`: memory limit passed to CodeQL for builds and queries. The default is
@@ -187,6 +205,7 @@ db_dir, error`. The `status` column is one of:
 |--------|---------|
 | `ok` | sources extracted, waiting for `build` |
 | `no_js` | no JavaScript/TypeScript, skipped |
+| `filtered` | left out by `--skip-bundled`; `error` says why |
 | `download_failed` / `extract_failed` | see `error` |
 | `db_ok` | the database is ready, or was added with `local --db` |
 | `db_failed` | the database build failed; see `error` and the create log |
@@ -203,7 +222,8 @@ are merged, and `path_count` says how many raw rows each one stands for.
 
 **`summary.csv`** has one row per extension: `extension_id, version, install_count,
 db_status`, one column per query holding the number of distinct hits, and then
-`total_results, queries_failed, timeouts`.
+`total_results, queries_failed, timeouts`. The reports always cover every query with
+results under `raw/`, even when `--queries` ran only some of them.
 A blank cell means the query failed or never ran, which is different from `0`.
 `db_status` is `ok`, `failed` or `skipped`.
 

@@ -87,6 +87,78 @@ class SearchTests(unittest.TestCase):
             self.assertEqual(mp.search_extensions(0), [])
         q.assert_not_called()
 
+    def test_max_installs_skips_popular_and_keeps_paging(self):
+        pages = [helpers.fake_response([helpers.raw_extension("p", "a", "1", installs=900),
+                                        helpers.raw_extension("p", "b", "1", installs=600)]),
+                 helpers.fake_response([helpers.raw_extension("p", "c", "1", installs=500),
+                                        helpers.raw_extension("p", "d", "1", installs=20)]),
+                 helpers.fake_response([helpers.raw_extension("p", "e", "1", installs=5)])]
+
+        def fake_query(body, timeout=60, delay=None):
+            return pages[body["filters"][0]["pageNumber"] - 1]
+
+        with mock.patch.object(mp, "_query_page", side_effect=fake_query) as q:
+            found = mp.search_extensions(2, page_size=2, max_installs=500)
+        self.assertEqual([e["extension_id"] for e in found], ["p.c", "p.d"])
+        self.assertEqual(q.call_count, 2)  # stops once enough are found
+
+    def test_iter_extensions_max_pages(self):
+        page = helpers.fake_response([helpers.raw_extension("p", "a", "1", installs=900)])
+        with mock.patch.object(mp, "_query_page", return_value=page) as q:
+            found = list(mp.iter_extensions(page_size=1, max_installs=10, max_pages=3))
+        self.assertEqual(found, [])
+        self.assertEqual(q.call_count, 3)
+
+
+class BundledTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.src = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def write(self, rel, text):
+        p = self.src / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text)
+
+    def test_plain_tsc_output(self):
+        self.write("package.json", '{"main": "./out/extension"}')
+        self.write("out/extension.js", 'const vscode = require("vscode");\n' * 50)
+        self.write("media/webview.js", "__webpack_require__")  # not the main code
+        self.assertEqual(mp.bundled_reason(str(self.src)), "")
+
+    def test_webpack_and_esbuild(self):
+        self.write("package.json", '{"main": "dist/extension.js"}')
+        self.write("dist/extension.js", '1398(e){"use strict";e.exports=require("vscode")}')
+        self.assertIn("bundled", mp.bundled_reason(str(self.src)))
+        self.write("dist/extension.js", "var x = __toESM(require('y'));")
+        self.assertIn("dist/extension.js", mp.bundled_reason(str(self.src)))
+
+    def test_minified(self):
+        self.write("package.json", '{"main": "extension.js"}')
+        self.write("extension.js", "a;" * 60000)  # 120 KB on one line
+        self.assertIn("minified", mp.bundled_reason(str(self.src)))
+        self.write("extension.js", "a;\n" * 60000)  # same size, short lines
+        self.assertEqual(mp.bundled_reason(str(self.src)), "")
+
+    def test_follows_stub_entry(self):
+        self.write("package.json", '{"main": "dist/proxy.js"}')
+        self.write("dist/proxy.js", 'module.exports = require("./real");')
+        self.write("dist/real.js", "__webpack_require__")
+        self.assertIn("dist/real.js", mp.bundled_reason(str(self.src)))
+        # loaded by a computed name: the largest script next to it is checked
+        self.write("dist/proxy.js", 'o = eval("require")(name);')
+        self.assertIn("dist/real.js", mp.bundled_reason(str(self.src)))
+
+    def test_no_entry(self):
+        self.assertEqual(mp.bundled_reason(str(self.src)), "")
+        self.write("package.json", '{"main": "missing.js"}')
+        self.assertEqual(mp.bundled_reason(str(self.src)), "")
+        self.write("package.json", "not json")
+        self.assertEqual(mp.bundled_reason(str(self.src)), "")
+
 
 class RetryTests(unittest.TestCase):
     def test_retries_on_429(self):

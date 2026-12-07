@@ -123,6 +123,42 @@ class ScrapeTests(CliTestCase):
         self.assertEqual(d.call_count, 1)
         self.assertIn("already scraped", out)
 
+    def fake_download_bundled(self, e, dest_dir, **kw):
+        files = {"extension/package.json": '{"main": "out/main.js"}',
+                 "extension/out/main.js": "x"}
+        if e["name"].startswith("packed"):
+            files["extension/out/main.js"] = "var m = __webpack_require__(1);"
+        return helpers.make_vsix(os.path.join(dest_dir, mp.vsix_filename(e)), files)
+
+    def test_skip_bundled_searches_until_count_kept(self):
+        found = [ext("plain"), ext("packed"), ext("plain2"), ext("plain3")]
+        with mock.patch.object(mp, "iter_extensions", return_value=iter(found)) as it, \
+                mock.patch.object(mp, "download_vsix",
+                                  side_effect=self.fake_download_bundled) as d:
+            rc, out = run_cli("scrape", "--work-dir", self.work, "--count", "2",
+                              "--skip-bundled", "--max-installs", "1000")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(it.call_args[1]["max_installs"], 1000)
+        self.assertEqual(d.call_count, 3)  # plain3 is never needed
+        self.assertEqual(self.statuses(), {"pub.plain": "ok", "pub.packed": "filtered",
+                                           "pub.plain2": "ok"})
+        rows = {r["extension_id"]: r for r in mp.read_manifest(str(self.manifest))}
+        self.assertIn("bundled", rows["pub.packed"]["error"])
+        self.assertIn("Kept 2 of 3 candidate(s).", out)
+
+        # Without the filter, the filtered extension is taken after all.
+        with mock.patch.object(mp, "search_extensions", return_value=[ext("packed")]), \
+                mock.patch.object(mp, "download_vsix", side_effect=self.fake_download_bundled):
+            run_cli("scrape", "--work-dir", self.work, "--count", "1")
+        self.assertEqual(self.statuses()["pub.packed"], "ok")
+
+    def test_max_installs_passed_to_search(self):
+        with mock.patch.object(mp, "search_extensions", return_value=[]) as s:
+            rc, _ = run_cli("scrape", "--work-dir", self.work, "--count", "5",
+                            "--max-installs", "250000")
+        self.assertEqual(rc, 0)
+        self.assertEqual(s.call_args[1]["max_installs"], 250000)
+
     def test_search_failure(self):
         with mock.patch.object(mp, "search_extensions", side_effect=OSError("offline")):
             rc, out = run_cli("scrape", "--work-dir", self.work, "--count", "1")
@@ -281,6 +317,19 @@ class QueryTests(CliTestCase):
         self.query_calls.clear()
         self.run_query_cmd("--rerun")
         self.assertEqual(len(self.query_calls), 6)
+
+    def test_partial_query_run_keeps_all_report_columns(self):
+        self.run_query_cmd()
+        send = self.repo / "queries" / "terminal-addon" / "send.ql"
+        self.run_query_cmd("--queries", str(send), "--rerun")
+        with open(Path(self.work) / "results" / "summary.csv", newline="") as f:
+            reader = csv.DictReader(f)
+            summary = {r["extension_id"]: r for r in reader}
+        for q in ("dataflow/x-to-shell.ql", "other/extra.ql", "terminal-addon/send.ql"):
+            self.assertIn(q, reader.fieldnames)
+        self.assertEqual(summary["pub.one"]["dataflow/x-to-shell.ql"], "1")
+        with open(Path(self.work) / "results" / "query_totals.csv", newline="") as f:
+            self.assertEqual(len(list(csv.DictReader(f))), 3)
 
     def marker_reason(self, ext_dir, slug):
         from untrustide_scan import results as res
