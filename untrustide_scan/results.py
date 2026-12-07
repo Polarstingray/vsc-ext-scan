@@ -4,27 +4,38 @@ Expected layout (produced by the pipeline)::
 
     work/raw/<ext-dir>/<query-slug>.csv     decoded results (see codeql.py)
     work/raw/<ext-dir>/<query-slug>.failed  optional marker: query run/decode failed
+                                            (first line ``reason: <reason>``)
 
 ``<ext-dir>`` is ``ext_dir_name(extension_id, version)`` and ``<query-slug>``
 is ``codeql.query_slug(relpath)`` (``dataflow/config-to-shell.ql`` ->
 ``dataflow__config-to-shell``).
 
 Outputs:
-    results.csv       long format, one row per query hit
+    results.csv       long format, one row per distinct (location, message) hit
+                      of a query; ``path_count`` is how many raw rows it stood for
     summary.csv       one row per extension, one count column per query
-    query_totals.csv  one row per query
+    query_totals.csv  one row per query, with failure counts by reason
 """
 
 import csv
 import re
 from pathlib import Path
 
-from .codeql import LOCATION_SUFFIX, slug_to_query
+from .codeql import (FAIL_COMPILE, FAIL_ERROR, FAIL_OOM, FAIL_REASONS,
+                     FAIL_SKIPPED, FAIL_TIMEOUT, LOCATION_SUFFIX,
+                     classify_failure, slug_to_query)
 
 RESULTS_COLUMNS = ["extension_id", "version", "query", "query_category",
-                   "result_index", "message", "location", "details"]
-TOTALS_COLUMNS = ["query", "extensions_run", "extensions_with_hits", "total_results"]
+                   "result_index", "message", "location", "details", "path_count"]
+TOTALS_COLUMNS = ["query", "extensions_run", "extensions_with_hits", "total_results",
+                  "total_paths", "timeouts", "oom", "compile_errors", "errors",
+                  "skipped"]
+# query_totals.csv column for each failure reason.
+_REASON_COLUMNS = {FAIL_TIMEOUT: "timeouts", FAIL_OOM: "oom",
+                   FAIL_COMPILE: "compile_errors", FAIL_ERROR: "errors",
+                   FAIL_SKIPPED: "skipped"}
 FAILED_MARKER_SUFFIX = ".failed"
+_REASON_PREFIX = "reason: "
 
 # "/abs/file.js:1:2:3:4" or "file:///abs/file.js:1:2" inside fallback CSV cells.
 _LOC_RE = re.compile(r"((?:file:)?/[^\s:,;\"']+):(\d+)(?::(\d+))?(?::(\d+):(\d+))?")
@@ -141,6 +152,31 @@ def read_decoded_csv(path):
 
 
 # --------------------------------------------------------------------------
+# failure markers
+# --------------------------------------------------------------------------
+
+def write_failure_marker(path, reason, text=""):
+    """Write a ``.failed`` marker whose first line records the reason."""
+    Path(path).write_text("%s%s\n%s" % (_REASON_PREFIX, reason, text or ""),
+                          encoding="utf-8")
+
+
+def read_failure_reason(path):
+    """Reason stored in a ``.failed`` marker.  Markers written before reasons
+    were recorded are classified from their log text."""
+    try:
+        text = Path(path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return FAIL_ERROR
+    first = text.split("\n", 1)[0].strip()
+    if first.startswith(_REASON_PREFIX):
+        reason = first[len(_REASON_PREFIX):].strip()
+        if reason in FAIL_REASONS:
+            return reason
+    return classify_failure(text)
+
+
+# --------------------------------------------------------------------------
 # collect / summarize
 # --------------------------------------------------------------------------
 
@@ -157,10 +193,15 @@ def _write_csv(path, columns, rows):
 def collect(raw_root, out_csv=None):
     """Walk ``raw_root/<ext-dir>/<query-slug>.csv`` and build the long table.
 
+    Path queries emit one raw row per (source, sink) path, so in bundled code
+    one location can repeat thousands of times.  Rows of one query on one
+    extension are therefore merged by ``(location, message)``; ``path_count``
+    holds how many raw rows each merged row stands for.
+
     Writes ``out_csv`` (if given) with ``RESULTS_COLUMNS`` and returns
     ``(rows, counts)`` where ``counts[ext_dir][query_rel]`` is the number of
-    results, or ``None`` if the query failed for that extension (a
-    ``<slug>.failed`` marker without a CSV).
+    distinct results, or ``None`` if the query failed for that extension (a
+    ``<slug>.failed`` marker without a CSV; see ``collect_failures``).
     """
     raw_root = Path(raw_root)
     rows, counts = [], {}
@@ -175,10 +216,14 @@ def collect(raw_root, out_csv=None):
             for csv_path in sorted(ext_dir.glob("*.csv")):
                 query_rel = slug_to_query(csv_path.stem)
                 header, data = read_decoded_csv(csv_path)
-                ext_counts[query_rel] = len(data)
+                merged = {}
                 for idx, r in enumerate(data):
                     message, location, details = interpret_row(header, r)
-                    rows.append({
+                    key = (location, message)
+                    if key in merged:
+                        merged[key]["path_count"] += 1
+                        continue
+                    merged[key] = {
                         "extension_id": ext_id,
                         "version": version,
                         "query": query_rel,
@@ -187,10 +232,29 @@ def collect(raw_root, out_csv=None):
                         "message": message,
                         "location": location,
                         "details": details,
-                    })
+                        "path_count": 1,
+                    }
+                ext_counts[query_rel] = len(merged)
+                rows.extend(merged.values())
     if out_csv:
         _write_csv(out_csv, RESULTS_COLUMNS, rows)
     return rows, counts
+
+
+def collect_failures(raw_root):
+    """``{ext_dir: {query_rel: reason}}`` for every query that has a
+    ``.failed`` marker and no results CSV."""
+    raw_root = Path(raw_root)
+    failures = {}
+    if raw_root.is_dir():
+        for ext_dir in sorted(p for p in raw_root.iterdir() if p.is_dir()):
+            for marker in sorted(ext_dir.glob("*" + FAILED_MARKER_SUFFIX)):
+                slug = marker.name[:-len(FAILED_MARKER_SUFFIX)]
+                if (ext_dir / (slug + ".csv")).exists():
+                    continue
+                failures.setdefault(ext_dir.name, {})[slug_to_query(slug)] = \
+                    read_failure_reason(marker)
+    return failures
 
 
 def _db_status(manifest_row, has_counts):
@@ -204,7 +268,8 @@ def _db_status(manifest_row, has_counts):
     return "skipped"
 
 
-def summarize(counts, summary_csv, totals_csv, manifest_rows=None, queries=None):
+def summarize(counts, summary_csv, totals_csv, manifest_rows=None, queries=None,
+              failures=None, path_totals=None):
     """Write ``summary.csv`` and ``query_totals.csv``.
 
     ``counts``: as returned by ``collect``.
@@ -214,10 +279,17 @@ def summarize(counts, summary_csv, totals_csv, manifest_rows=None, queries=None)
     ``queries``: query relpaths for the column order; defaults to every
     query seen in ``counts``.
 
-    Per-query cells are the hit count, or empty if the query was not run or
-    failed for that extension.  Returns ``(summary_rows, totals_rows)``.
+    ``failures``: as returned by ``collect_failures``; counted per reason in
+    the totals and per extension in ``queries_failed`` / ``timeouts``.
+    ``path_totals``: ``{query_rel: raw row count}`` for ``total_paths``.
+
+    Per-query cells are the number of distinct results, or empty if the query
+    was not run or failed for that extension.  Returns
+    ``(summary_rows, totals_rows)``.
     """
     manifest_rows = manifest_rows or []
+    failures = failures or {}
+    path_totals = path_totals or {}
     if queries is None:
         queries = sorted({q for c in counts.values() for q in c})
     else:
@@ -235,8 +307,11 @@ def summarize(counts, summary_csv, totals_csv, manifest_rows=None, queries=None)
             order.append(key)
 
     summary_rows = []
-    totals = {q: {"query": q, "extensions_run": 0, "extensions_with_hits": 0,
-                  "total_results": 0} for q in queries}
+    totals = {}
+    for q in queries:
+        totals[q] = dict({"query": q, "extensions_run": 0, "extensions_with_hits": 0,
+                          "total_results": 0, "total_paths": path_totals.get(q, 0)},
+                         **{col: 0 for col in _REASON_COLUMNS.values()})
     for key in order:
         m = by_dir.get(key)
         ext_counts = counts.get(key, {})
@@ -249,7 +324,11 @@ def summarize(counts, summary_csv, totals_csv, manifest_rows=None, queries=None)
                "install_count": (m or {}).get("install_count", ""),
                "db_status": db_status}
         total = 0
+        ext_failures = failures.get(key, {}) if db_status == "ok" else {}
         for q in queries:
+            reason = ext_failures.get(q)
+            if reason in _REASON_COLUMNS:
+                totals[q][_REASON_COLUMNS[reason]] += 1
             n = ext_counts.get(q)
             if n is None or db_status != "ok":
                 row[q] = ""
@@ -261,10 +340,14 @@ def summarize(counts, summary_csv, totals_csv, manifest_rows=None, queries=None)
             if n > 0:
                 totals[q]["extensions_with_hits"] += 1
         row["total_results"] = total if db_status == "ok" else ""
+        failed_here = [q for q in queries if q in ext_failures]
+        row["queries_failed"] = len(failed_here) if db_status == "ok" else ""
+        row["timeouts"] = (sum(1 for q in failed_here if ext_failures[q] == FAIL_TIMEOUT)
+                           if db_status == "ok" else "")
         summary_rows.append(row)
 
     columns = (["extension_id", "version", "install_count", "db_status"]
-               + queries + ["total_results"])
+               + queries + ["total_results", "queries_failed", "timeouts"])
     _write_csv(summary_csv, columns, summary_rows)
     totals_rows = [totals[q] for q in queries]
     _write_csv(totals_csv, TOTALS_COLUMNS, totals_rows)

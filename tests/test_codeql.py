@@ -251,5 +251,95 @@ class DecodeTests(unittest.TestCase):
         self.assertEqual(n, 1)
 
 
+class FailureTests(unittest.TestCase):
+    def test_classify_failure(self):
+        self.assertEqual(cq.classify_failure("x\n[untrustide-scan] TIMED OUT after 1801s"),
+                         cq.FAIL_TIMEOUT)
+        self.assertEqual(cq.classify_failure(
+            "A fatal error occurred: Exit status 137 from command: [autobuild.sh]"),
+            cq.FAIL_OOM)
+        self.assertEqual(cq.classify_failure("java.lang.OutOfMemoryError: heap"), cq.FAIL_OOM)
+        self.assertEqual(cq.classify_failure("ERROR: could not resolve"), cq.FAIL_ERROR)
+        self.assertEqual(cq.classify_failure(None), cq.FAIL_ERROR)
+        self.assertFalse(cq.is_oom("exit code 1370"))
+
+    def test_default_ram(self):
+        with tempfile.NamedTemporaryFile("w", suffix="meminfo", delete=False) as f:
+            f.write("MemTotal:       12065204 kB\nMemFree: 1 kB\n")
+        try:
+            self.assertEqual(cq.default_ram_mb(meminfo=f.name), 8247)
+        finally:
+            os.unlink(f.name)
+        self.assertEqual(cq.default_ram_mb(meminfo="/nonexistent/meminfo"), 0)
+
+
+class CheckQueriesTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        d = Path(self.tmp.name)
+        self.good, self.bad = d / "good.ql", d / "bad.ql"
+        self.good.write_text("select 1")
+        self.bad.write_text("select ${x}")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_all_ok(self):
+        with mock.patch.object(cq, "_run", return_value=fake_run_result()) as run:
+            failed, _ = cq.check_queries("codeql", [self.good, self.bad],
+                                         additional_packs="/packs")
+        self.assertEqual(failed, set())
+        cmd = run.call_args[0][0]
+        self.assertEqual(cmd[:5], ["codeql", "query", "compile", "--check-only",
+                                   "--keep-going"])
+        self.assertIn("--additional-packs", cmd)
+        self.assertEqual(cmd[-2:], [str(self.good.resolve()), str(self.bad.resolve())])
+
+    def test_failed_queries_are_named(self):
+        out = ("Done [1/2] %s.\nERROR: token recognition error at: '$' (%s:1,8-9)\n"
+               "Failed [2/2] %s.\nERROR: Failed: The following 1 queries have errors:\n"
+               % (self.good, self.bad, self.bad))
+        with mock.patch.object(cq, "_run", return_value=fake_run_result(2, out)):
+            failed, text = cq.check_queries("codeql", [self.good, self.bad])
+        self.assertEqual(failed, {str(self.bad.resolve())})
+        self.assertIn("token recognition", text)
+
+    def test_unattributed_failure(self):
+        with mock.patch.object(cq, "_run", return_value=fake_run_result(2, "ERROR: no pack")):
+            failed, _ = cq.check_queries("codeql", [self.good])
+        self.assertIsNone(failed)
+
+
+class FingerprintTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name) / "queries"
+        (self.root / "a" / "sub").mkdir(parents=True)
+        (self.root / "b").mkdir()
+        self.q = self.root / "a" / "sub" / "q.ql"
+        self.q.write_text("import Lib select 1")
+        (self.root / "a" / "Lib.qll").write_text("v1")
+        (self.root / "b" / "Other.qll").write_text("v1")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_tracks_query_and_libraries_above_it(self):
+        fp = cq.query_fingerprint(self.q, self.root)
+        self.assertEqual(fp, cq.query_fingerprint(self.q, self.root))
+        (self.root / "b" / "Other.qll").write_text("v2")  # unrelated folder
+        self.assertEqual(fp, cq.query_fingerprint(self.q, self.root))
+        (self.root / "a" / "Lib.qll").write_text("v2")
+        fp2 = cq.query_fingerprint(self.q, self.root)
+        self.assertNotEqual(fp, fp2)
+        self.q.write_text("import Lib select 2")
+        self.assertNotEqual(fp2, cq.query_fingerprint(self.q, self.root))
+
+    def test_without_root(self):
+        fp = cq.query_fingerprint(self.q)
+        (self.root / "a" / "Lib.qll").write_text("v2")  # above the query's folder
+        self.assertEqual(fp, cq.query_fingerprint(self.q))
+
+
 if __name__ == "__main__":
     unittest.main()
