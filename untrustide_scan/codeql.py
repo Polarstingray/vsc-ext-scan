@@ -19,6 +19,7 @@ If JSON decoding fails we fall back to plain ``--format=csv`` output (no
 import csv
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -162,6 +163,51 @@ def codeql_version(codeql):
 
 
 # --------------------------------------------------------------------------
+# failures and resources
+# --------------------------------------------------------------------------
+
+# Failure reasons, as stored in .failed markers and counted in the reports.
+FAIL_COMPILE = "compile_error"
+FAIL_TIMEOUT = "timeout"
+FAIL_OOM = "oom"
+FAIL_ERROR = "error"
+FAIL_SKIPPED = "skipped"
+FAIL_REASONS = (FAIL_COMPILE, FAIL_TIMEOUT, FAIL_OOM, FAIL_ERROR, FAIL_SKIPPED)
+
+# Exit status 137 = SIGKILL, which on Linux almost always means the OOM killer.
+_OOM_RE = re.compile(r"(?:exit status|code)[ :]*137\b|OutOfMemoryError|out of memory",
+                     re.IGNORECASE)
+TIMEOUT_TEXT = "TIMED OUT after"
+
+
+def is_oom(text):
+    return bool(_OOM_RE.search(text or ""))
+
+
+def classify_failure(text):
+    """Failure reason for the log text of a failed run (see FAIL_REASONS)."""
+    text = text or ""
+    if TIMEOUT_TEXT in text:
+        return FAIL_TIMEOUT
+    if is_oom(text):
+        return FAIL_OOM
+    return FAIL_ERROR
+
+
+def default_ram_mb(fraction=0.7, meminfo="/proc/meminfo"):
+    """``fraction`` of physical memory in MB, or 0 (CodeQL's default) if
+    it can't be determined.  CodeQL's own default can be as low as 1800 MB."""
+    try:
+        with open(meminfo, encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("MemTotal:"):
+                    return int(int(line.split()[1]) / 1024 * fraction)
+    except (OSError, ValueError, IndexError):
+        pass
+    return 0
+
+
+# --------------------------------------------------------------------------
 # databases
 # --------------------------------------------------------------------------
 
@@ -283,6 +329,31 @@ def install_packs(codeql, queries_dir, timeout=None):
     codeql/javascript-all if needed).  Returns (ok, log_text)."""
     r = _run([codeql, "pack", "install", str(queries_dir)], timeout=timeout)
     return r.ok, r.log_text()
+
+
+_COMPILE_FAILED_RE = re.compile(r"^Failed \[\d+/\d+\] (.+?)\.?\s*$", re.MULTILINE)
+
+
+def check_queries(codeql, query_paths, additional_packs=None, timeout=None):
+    """Type-check every query once with ``codeql query compile --check-only``.
+
+    Returns ``(failed, log_text)``: ``failed`` is the set of resolved query
+    paths that do not compile, or ``None`` if the check itself could not
+    tell (then every query should simply be run).
+    """
+    paths = [str(Path(q).resolve()) for q in query_paths]
+    if not paths:
+        return set(), ""
+    cmd = [codeql, "query", "compile", "--check-only", "--keep-going"]
+    if additional_packs:
+        cmd += ["--additional-packs", str(additional_packs)]
+    r = _run(cmd + ["--"] + paths, timeout=timeout)
+    if r.ok:
+        return set(), r.log_text()
+    text = r.log_text()
+    failed = {str(Path(m).resolve()) for m in _COMPILE_FAILED_RE.findall(text)}
+    failed &= set(paths)
+    return (failed or None), text
 
 
 def run_query(codeql, query_path, db_dir, out_bqrs, timeout=None, threads=0,

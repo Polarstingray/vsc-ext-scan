@@ -170,6 +170,28 @@ class BuildTests(CliTestCase):
             run_cli("build", "--work-dir", self.work, "--retry-failed")
             self.assertEqual(c.call_count, 1)
 
+    def test_oom_build_is_retried_single_threaded(self):
+        threads = []
+
+        def fake_create(codeql, source_dir, db_dir, **kw):
+            threads.append(kw["threads"])
+            if source_dir.endswith("/b") and kw["threads"] != 1:
+                return False, "A fatal error occurred: Exit status 137 from command"
+            if source_dir.endswith("/c"):
+                return False, "A fatal error occurred: Exit status 137 from command"
+            helpers.make_db(db_dir)
+            return True, ""
+
+        with mock.patch.object(cq, "find_codeql", return_value="codeql"), \
+                mock.patch.object(cq, "codeql_version", return_value="2.0"), \
+                mock.patch.object(cq, "create_database", side_effect=fake_create):
+            rc, out = run_cli("build", "--work-dir", self.work, "--ram", "0")
+        self.assertEqual(rc, 0)
+        self.assertEqual(threads, [0, 0, 1, 0, 1])
+        self.assertEqual(self.statuses()["pub.b"], "db_ok")
+        rows = {r["extension_id"]: r for r in mp.read_manifest(str(self.manifest))}
+        self.assertTrue(rows["pub.c"]["error"].startswith("oom: "))
+
     def test_missing_codeql(self):
         with mock.patch.object(cq, "find_codeql", side_effect=cq.CodeQLError("no codeql")):
             rc, out = run_cli("build", "--work-dir", self.work)
@@ -198,13 +220,20 @@ class QueryTests(CliTestCase):
             dict(ext("bad"), status="db_failed"),
         ], str(self.manifest))
         self.query_calls = []
+        self.broken = set()    # resolved query paths that fail the compile check
+        self.timing_out = set()  # (query name, db name) pairs that time out
 
     def fake_run_query(self, codeql, query, db_dir, out_bqrs, **kw):
         self.query_calls.append((Path(query).name, Path(db_dir).name))
+        if (Path(query).name, Path(db_dir).name) in self.timing_out:
+            return False, "$ codeql query run\n[untrustide-scan] TIMED OUT after 1801s\n"
         if Path(db_dir).name == "db2" and Path(query).name == "send.ql":
             return False, "ERROR: could not resolve module"
         Path(out_bqrs).write_bytes(b"bqrs")
         return True, ""
+
+    def fake_check(self, codeql, queries, **kw):
+        return set(self.broken), ""
 
     def fake_decode(self, codeql, bqrs, out_csv, log_path=None):
         with open(out_csv, "w", newline="") as f:
@@ -216,10 +245,11 @@ class QueryTests(CliTestCase):
     def run_query_cmd(self, *extra):
         with mock.patch.object(cq, "find_codeql", return_value="codeql"), \
                 mock.patch.object(cq, "codeql_version", return_value="2.0"), \
+                mock.patch.object(cq, "check_queries", side_effect=self.fake_check), \
                 mock.patch.object(cq, "run_query", side_effect=self.fake_run_query), \
                 mock.patch.object(cq, "decode_bqrs", side_effect=self.fake_decode):
             return run_cli("query", "--work-dir", self.work,
-                           "--untrustide-dir", str(self.repo), *extra)
+                           "--untrustide-dir", str(self.repo), "--ram", "0", *extra)
 
     def test_query_pipeline(self):
         rc, out = self.run_query_cmd()
@@ -250,6 +280,52 @@ class QueryTests(CliTestCase):
         self.query_calls.clear()
         self.run_query_cmd("--rerun")
         self.assertEqual(len(self.query_calls), 4)
+
+    def marker_reason(self, ext_dir, slug):
+        from untrustide_scan import results as res
+        return res.read_failure_reason(Path(self.work) / "raw" / ext_dir / (slug + ".failed"))
+
+    def test_broken_queries_are_not_run(self):
+        self.broken = {str((self.repo / "queries" / "dataflow" / "x-to-shell.ql").resolve())}
+        rc, out = self.run_query_cmd()
+        self.assertEqual(rc, 0, out)
+        self.assertIn("dataflow/x-to-shell.ql does not compile", out)
+        self.assertEqual({c[0] for c in self.query_calls}, {"send.ql"})
+        self.assertEqual(self.marker_reason("pub.one@1.0", "dataflow__x-to-shell"),
+                         "compile_error")
+        with open(Path(self.work) / "results" / "query_totals.csv", newline="") as f:
+            totals = {r["query"]: r for r in csv.DictReader(f)}
+        self.assertEqual(totals["dataflow/x-to-shell.ql"]["compile_errors"], "2")
+
+    def test_cheap_queries_run_first(self):
+        self.run_query_cmd()
+        names = [c[0] for c in self.query_calls if c[1] == "db1"]
+        self.assertEqual(names, ["send.ql", "x-to-shell.ql"])
+
+    def test_timeout_budget_and_no_retry(self):
+        self.timing_out = {("send.ql", "db1")}
+        rc, out = self.run_query_cmd("--max-timeouts", "1")
+        self.assertEqual(rc, 0, out)
+        # send.ql (cheap, runs first) times out, so x-to-shell.ql is skipped on db1
+        self.assertNotIn(("x-to-shell.ql", "db1"), self.query_calls)
+        self.assertIn("timeout", out)
+        self.assertEqual(self.marker_reason("pub.one@1.0", "terminal-addon__send"), "timeout")
+        self.assertEqual(self.marker_reason("pub.one@1.0", "dataflow__x-to-shell"), "skipped")
+        with open(Path(self.work) / "results" / "summary.csv", newline="") as f:
+            summary = {r["extension_id"]: r for r in csv.DictReader(f)}
+        self.assertEqual((summary["pub.one"]["queries_failed"],
+                          summary["pub.one"]["timeouts"]), ("2", "1"))
+
+        # Resume: timed-out and skipped queries are not retried by default...
+        self.query_calls.clear()
+        self.run_query_cmd("--max-timeouts", "1")
+        self.assertNotIn("db1", {c[1] for c in self.query_calls})
+        # ...but are with --retry-timeouts.
+        self.timing_out = set()
+        self.query_calls.clear()
+        self.run_query_cmd("--retry-timeouts")
+        self.assertEqual(sorted(c[0] for c in self.query_calls if c[1] == "db1"),
+                         ["send.ql", "x-to-shell.ql"])
 
     def test_explicit_queries(self):
         q = self.repo / "queries" / "other" / "ignored.ql"

@@ -86,14 +86,22 @@ Useful options:
 - `--sort installs|rating|updated|name`, `--query TEXT`, `--category C`: control the Marketplace search.
 - `--threads N`: passed to CodeQL. The default, `0`, uses one thread per core.
 - `--timeout SEC`: time limit for each database build. `--query-timeout SEC` sets the limit for each query on each database. Both default to 1800, and `0` turns the limit off.
-- `--ram MB`: memory limit passed to CodeQL for builds and queries. CodeQL's own
-  default can be as low as 1800 MB, which is too little for large bundled extensions.
+- `--ram MB`: memory limit passed to CodeQL for builds and queries. The default is
+  70% of physical memory. `0` uses CodeQL's own default, which can be as low as
+  1800 MB and is too little for large bundled extensions.
 - `--skip-minified`: let CodeQL skip files that look minified. By default the tool
   sets `CODEQL_EXTRACTOR_JAVASCRIPT_ALLOW_MINIFIED_FILES=true` so they are analyzed,
   because most extensions ship only bundled, minified JavaScript and CodeQL would
   otherwise ignore almost all of it.
 - `--overwrite`: rebuild databases that already exist. `--retry-failed`: try failed builds again.
-- `--rerun`: run queries again even if they already have results.
+- `--rerun`: run queries again even if they already have results, including ones
+  that timed out or were skipped.
+- `--max-timeouts N`: after N query timeouts on one database, skip that database's
+  remaining queries. The default is 2, and `0` never skips.
+- `--retry-timeouts`: retry queries that timed out or were skipped in an earlier
+  run. Without it they are left alone, so resuming a run doesn't spend the same
+  hours again.
+- `--no-preflight`: don't type-check the queries before running them.
 - `--keep-bqrs`: keep CodeQL's raw `.bqrs` result files.
 - `--untrustide-dir DIR`: the UntrustIDE repo root (or set `$UNTRUSTIDE_DIR`). The default query folders are `queries/dataflow`, `queries/source-and-sink`, `queries/terminal-addon` and `queries/envVar-addons`.
 
@@ -106,7 +114,21 @@ a run is interrupted or crashes, run the same command again to continue.
 When one extension fails to download, extract, build or run a query, the tool
 prints a `!` line, records the problem, and moves on to the next one. The manifest
 `status` and `error` columns hold the details, and so do the log files: `work/db/<ext>.create.log`
-for builds and `work/raw/<ext>/<query>.log` for queries.
+for builds and `work/raw/<ext>/<query>.log` for queries. Every log line starts with a timestamp.
+
+To keep failures cheap, the `query` step:
+
+- **Checks all queries first.** One `codeql query compile --check-only` call
+  (about a minute) finds queries that don't compile. They are reported once and
+  recorded as `compile_error` instead of failing on every database.
+- **Runs cheap queries first.** On each database, `source-and-sink`, then
+  `terminal-addon`, then `envVar-addons`, then `dataflow`. Databases run smallest first.
+- **Limits timeouts per database.** After `--max-timeouts` timeouts on one database,
+  its remaining queries are recorded as `skipped`.
+- **Updates the reports after every database,** so you can look at them during a long run.
+
+A build killed for running out of memory (exit status 137) is retried once with one
+thread. If it fails again, its manifest `error` starts with `oom:`.
 
 Expect database builds to take from about 20 seconds to several minutes per
 extension. The first query run against a database also compiles the query,
@@ -122,7 +144,8 @@ work/
   src/<ext>/extension/      extracted source (<ext> = publisher.name@version)
   db/<ext>/                 CodeQL databases (+ <ext>.create.log)
   raw/<ext>/<query>.csv     decoded results of one query on one extension
-  raw/<ext>/<query>.failed  marker: this query failed for this extension
+  raw/<ext>/<query>.failed  marker: this query failed for this extension; the first
+                            line is `reason: compile_error|timeout|oom|error|skipped`
   results/
     manifest.csv
     results.csv
@@ -145,20 +168,27 @@ db_dir, error`. The `status` column is one of:
 | `db_ok` | the database is ready, or was added with `local --db` |
 | `db_failed` | the database build failed; see `error` and the create log |
 
-**`results.csv`** has one row per query hit: `extension_id, version, query,
-query_category, result_index, message, location, details`.
+**`results.csv`** has one row per distinct query hit: `extension_id, version, query,
+query_category, result_index, message, location, details, path_count`.
+Path queries return one row per source-to-sink path, so in bundled code the same
+location can repeat thousands of times. Rows with the same `location` and `message`
+are merged, and `path_count` says how many raw rows each one stands for.
 - `query_category` is the query's top-level folder, for example `dataflow`.
 - `message` is the query's message, with any `$@` placeholders filled in.
 - `location` is `/path/file.js:startLine:startCol:endLine:endCol`.
 - `details` lists the other selected columns as `name=value; ...`.
 
 **`summary.csv`** has one row per extension: `extension_id, version, install_count,
-db_status`, one column per query holding the number of hits, and then `total_results`.
+db_status`, one column per query holding the number of distinct hits, and then
+`total_results, queries_failed, timeouts`.
 A blank cell means the query failed or never ran, which is different from `0`.
 `db_status` is `ok`, `failed` or `skipped`.
 
 **`query_totals.csv`** has one row per query: `query, extensions_run,
-extensions_with_hits, total_results`.
+extensions_with_hits, total_results, total_paths`, then how many extensions it
+failed on, by reason: `timeouts, oom, compile_errors, errors, skipped`. Read
+`extensions_run` together with these. A query that timed out on the 14 largest
+extensions has really only been run on the small ones.
 
 ## Adding new queries
 

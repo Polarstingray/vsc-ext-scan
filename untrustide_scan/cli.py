@@ -13,6 +13,7 @@ Work directory layout (default ``./work``)::
     src/<ext-dir>/extension/        extracted sources
     db/<ext-dir>/                   CodeQL databases (+ <ext-dir>.create.log)
     raw/<ext-dir>/<query-slug>.*    per-query bqrs / decoded csv / log / .failed
+                                    (.failed starts with ``reason: <reason>``)
     results/manifest.csv            one row per extension, with its status
     results/results.csv             one row per query hit
     results/summary.csv             one row per extension, count per query
@@ -26,6 +27,7 @@ import argparse
 import os
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 from . import __version__
@@ -46,6 +48,11 @@ SCRAPE_DONE = {ST_OK, ST_NO_JS, ST_DB_OK, ST_DB_FAILED}
 
 QUERY_SUBDIRS = ["dataflow", "source-and-sink", "terminal-addon", "envVar-addons"]
 
+# Order in which query folders are run on each database: cheap source/sink
+# listings first, whole-program taint tracking last, so that the per-database
+# timeout budget (--max-timeouts) mostly cuts the expensive tail.
+QUERY_RUN_ORDER = ["source-and-sink", "terminal-addon", "envVar-addons", "dataflow"]
+
 # The UntrustIDE repo is expected next to this package (repo root/UntrustIDE).
 DEFAULT_UNTRUSTIDE_DIR = Path(__file__).resolve().parent.parent / "UntrustIDE"
 
@@ -54,12 +61,16 @@ DEFAULT_UNTRUSTIDE_DIR = Path(__file__).resolve().parent.parent / "UntrustIDE"
 # small helpers
 # --------------------------------------------------------------------------
 
+def _stamp():
+    return time.strftime("%Y-%m-%d %H:%M:%S")
+
+
 def log(msg):
-    print(msg, flush=True)
+    print("%s %s" % (_stamp(), msg), flush=True)
 
 
 def warn(msg):
-    print("  ! " + msg, file=sys.stderr, flush=True)
+    print("%s   ! %s" % (_stamp(), msg), file=sys.stderr, flush=True)
 
 
 def short_error(err, limit=300):
@@ -261,6 +272,16 @@ def _timeout(seconds):
     return seconds if seconds and seconds > 0 else None
 
 
+def _ram(args):
+    """--ram in MB: the given value, or 70% of physical memory if unset."""
+    if args.ram is None:
+        args.ram = cq.default_ram_mb()
+        if args.ram:
+            log("Using --ram=%d (70%% of physical memory; pass --ram to change)"
+                % args.ram)
+    return args.ram
+
+
 def cmd_build(args, codeql=None):
     work = Work(args.work_dir)
     exts = work.load()
@@ -279,6 +300,7 @@ def cmd_build(args, codeql=None):
     codeql = codeql or _find_codeql(args)
     if not codeql:
         return 1
+    _ram(args)
 
     n = len(todo)
     counts = {}
@@ -311,22 +333,33 @@ def build_one(work, entry, prefix, codeql, args):
         warn("%s %s" % (prefix, entry["error"]))
         return
     log("%s creating database" % prefix)
-    try:
-        ok, text = cq.create_database(codeql, src, db_dir, threads=args.threads,
-                                      timeout=_timeout(args.timeout),
-                                      overwrite=args.overwrite,
-                                      allow_minified=not args.skip_minified,
-                                      ram=args.ram)
-    except Exception as e:  # noqa: BLE001
-        ok, text = False, str(e)
+    ok, text = _create_database(codeql, src, db_dir, args, args.threads)
+    if not ok and cq.is_oom(text) and args.threads != 1:
+        # Killed for memory: one retry with a single thread, which lowers
+        # the extractor's peak memory use.
+        warn("%s database build ran out of memory; retrying with --threads 1" % prefix)
+        ok, text = _create_database(codeql, src, db_dir, args, 1)
     if ok:
         entry["status"], entry["db_dir"], entry["error"] = ST_DB_OK, str(db_dir), ""
         log("%s database ok" % prefix)
     else:
         entry["status"] = ST_DB_FAILED
         entry["error"] = short_error(last_lines(text, 3))
+        if cq.is_oom(text):
+            entry["error"] = short_error("oom: " + entry["error"])
         warn("%s database failed (see %s): %s"
              % (prefix, cq.database_log_path(db_dir), entry["error"]))
+
+
+def _create_database(codeql, src, db_dir, args, threads):
+    try:
+        return cq.create_database(codeql, src, db_dir, threads=threads,
+                                  timeout=_timeout(args.timeout),
+                                  overwrite=args.overwrite,
+                                  allow_minified=not args.skip_minified,
+                                  ram=_ram(args))
+    except Exception as e:  # noqa: BLE001
+        return False, str(e)
 
 
 # --------------------------------------------------------------------------
@@ -375,24 +408,87 @@ def cmd_query(args, codeql=None):
             ok, text = cq.install_packs(codeql, queries_root)
             if not ok:
                 warn("codeql pack install failed: %s" % short_error(last_lines(text)))
+        _ram(args)
         additional = args.additional_packs
+        broken = set() if args.no_preflight else preflight(codeql, queries, rels,
+                                                           additional)
+        # Smallest databases first: an interrupted run still covers the most
+        # extensions, and expensive outliers come last.
+        todo.sort(key=lambda e: _dir_size(work.db_dir(e)))
         n = len(todo)
         for i, entry in enumerate(todo, 1):
             prefix = "[%d/%d] %s:" % (i, n, work.key(entry))
-            query_one(work, entry, prefix, codeql, queries, rels, args, additional)
+            query_one(work, entry, prefix, codeql, queries, rels, args, additional,
+                      broken)
+            # Keep the reports current so a long run can be inspected (and a
+            # crash late in it still leaves usable CSVs).
+            write_reports(work, exts, rels, quiet=True)
 
     write_reports(work, exts, rels)
     return 0
 
 
-def query_one(work, entry, prefix, codeql, queries, rels, args, additional):
-    """Run every query against one database; failures become .failed markers."""
+def preflight(codeql, queries, rels, additional):
+    """Type-check all queries once.  Returns the set of resolved paths of
+    queries that do not compile; those are recorded as failed instead of
+    being run against every database."""
+    log("Checking that %d quer%s compile..."
+        % (len(queries), "y" if len(queries) == 1 else "ies"))
+    try:
+        failed, text = cq.check_queries(codeql, queries, additional_packs=additional)
+    except cq.CodeQLError as e:
+        failed, text = None, str(e)
+    if failed is None:
+        warn("query check failed without naming a query; running all queries "
+             "anyway: %s" % short_error(error_excerpt(text, 2)))
+        return set()
+    for q, rel in zip(queries, rels):
+        if str(Path(q).resolve()) in failed:
+            warn("%s does not compile; it will be skipped" % rel)
+    if failed:
+        log("%d quer%s will not be run (compile errors)."
+            % (len(failed), "y" if len(failed) == 1 else "ies"))
+    return failed
+
+
+def _dir_size(path):
+    total = 0
+    for root, _, files in os.walk(str(path)):
+        for f in files:
+            try:
+                total += os.path.getsize(os.path.join(root, f))
+            except OSError:
+                pass
+    return total
+
+
+def _run_order(rels):
+    """Indexes into ``rels`` in the order the queries should run."""
+    def rank(i):
+        cat = res.query_category(rels[i])
+        pos = QUERY_RUN_ORDER.index(cat) if cat in QUERY_RUN_ORDER else len(QUERY_RUN_ORDER)
+        return (pos, rels[i])
+    return sorted(range(len(rels)), key=rank)
+
+
+def query_one(work, entry, prefix, codeql, queries, rels, args, additional,
+              broken=frozenset()):
+    """Run every query against one database; failures become .failed markers.
+
+    Queries in ``broken`` (resolved paths that failed the compile check) are
+    not run.  Queries that timed out, or were skipped for the timeout budget,
+    in an earlier run are not retried unless --retry-timeouts or --rerun.
+    After --max-timeouts timeouts on this database the remaining queries are
+    skipped.
+    """
     db_dir = work.db_dir(entry)
     raw = work.raw / work.key(entry)
     raw.mkdir(parents=True, exist_ok=True)
     m = len(queries)
-    done = failed = skipped = 0
-    for j, (q, rel) in enumerate(zip(queries, rels), 1):
+    done = failed = skipped = timeouts = 0
+    budget = args.max_timeouts
+    for j in _run_order(rels):
+        q, rel = queries[j], rels[j]
         slug = cq.query_slug(rel)
         out_csv = raw / (slug + ".csv")
         bqrs = raw / (slug + ".bqrs")
@@ -401,16 +497,31 @@ def query_one(work, entry, prefix, codeql, queries, rels, args, additional):
         if out_csv.is_file() and not args.rerun:
             skipped += 1
             continue
+        if (marker.is_file() and not (args.rerun or args.retry_timeouts)
+                and res.read_failure_reason(marker) in (cq.FAIL_TIMEOUT, cq.FAIL_SKIPPED)):
+            skipped += 1
+            continue
         for p in (out_csv, marker, qlog):
             if p.exists():
                 p.unlink()
-        log("%s query %d/%d %s" % (prefix, j, m, rel))
+        if str(Path(q).resolve()) in broken:
+            failed += 1
+            res.write_failure_marker(marker, cq.FAIL_COMPILE,
+                                     "query failed the compile check\n")
+            continue
+        if budget and timeouts >= budget:
+            failed += 1
+            res.write_failure_marker(marker, cq.FAIL_SKIPPED,
+                                     "skipped after %d timeouts on this database\n"
+                                     % timeouts)
+            continue
+        log("%s query %d/%d %s" % (prefix, j + 1, m, rel))
         try:
             ok, text = cq.run_query(codeql, q, db_dir, bqrs,
                                     timeout=_timeout(args.query_timeout),
                                     threads=args.threads,
                                     additional_packs=additional, log_path=qlog,
-                                    ram=args.ram)
+                                    ram=_ram(args))
             if ok:
                 ok, nrows, text = cq.decode_bqrs(codeql, bqrs, out_csv, log_path=qlog)
         except Exception as e:  # noqa: BLE001
@@ -423,17 +534,29 @@ def query_one(work, entry, prefix, codeql, queries, rels, args, additional):
             failed += 1
             if out_csv.exists():
                 out_csv.unlink()
-            marker.write_text(text or "failed\n", encoding="utf-8")
-            warn("%s %s failed (see %s): %s"
-                 % (prefix, rel, qlog, short_error(error_excerpt(text, 2))))
+            reason = cq.classify_failure(text)
+            if reason == cq.FAIL_TIMEOUT:
+                timeouts += 1
+            res.write_failure_marker(marker, reason, text or "failed\n")
+            warn("%s %s failed: %s (see %s): %s"
+                 % (prefix, rel, reason, qlog, short_error(error_excerpt(text, 2))))
+            if budget and timeouts == budget:
+                warn("%s %d timeouts on this database; skipping its remaining "
+                     "queries (--max-timeouts)" % (prefix, timeouts))
     log("%s %d ran, %d failed, %d already done" % (prefix, done, failed, skipped))
 
 
-def write_reports(work, exts, rels):
+def write_reports(work, exts, rels, quiet=False):
     rows, counts = res.collect(work.raw, work.results / "results.csv")
+    path_totals = {}
+    for r in rows:
+        path_totals[r["query"]] = path_totals.get(r["query"], 0) + r["path_count"]
     res.summarize(counts, work.results / "summary.csv",
                   work.results / "query_totals.csv",
-                  manifest_rows=exts, queries=rels)
+                  manifest_rows=exts, queries=rels,
+                  failures=res.collect_failures(work.raw), path_totals=path_totals)
+    if quiet:
+        return
     log("Wrote %d result row(s) to %s" % (len(rows), work.results / "results.csv"))
     log("Summary: %s, totals: %s" % (work.results / "summary.csv",
                                      work.results / "query_totals.csv"))
@@ -473,10 +596,10 @@ def build_parser():
              "are not visible to this tool.")
     codeql_opts.add_argument("--threads", type=int, default=0,
                              help="CodeQL --threads value (0 = one per core; default 0)")
-    codeql_opts.add_argument("--ram", type=int, default=0, metavar="MB",
+    codeql_opts.add_argument("--ram", type=int, default=None, metavar="MB",
                              help="CodeQL --ram value in MB for builds and queries "
                                   "(0 = CodeQL's own default, which can be as low "
-                                  "as 1800 MB; default 0)")
+                                  "as 1800 MB; default: 70%% of physical memory)")
 
     scrape_opts = argparse.ArgumentParser(add_help=False)
     g = scrape_opts.add_argument_group("scrape options")
@@ -515,7 +638,16 @@ def build_parser():
     g.add_argument("--query-timeout", type=int, default=1800, metavar="SEC",
                    help="max seconds per query per database, 0 = none (default: 1800)")
     g.add_argument("--rerun", action="store_true",
-                   help="re-run queries that already have results")
+                   help="re-run queries that already have results (and ones "
+                        "that timed out or were skipped)")
+    g.add_argument("--max-timeouts", type=int, default=2, metavar="N",
+                   help="after N query timeouts on one database, skip its "
+                        "remaining queries, 0 = never (default: 2)")
+    g.add_argument("--retry-timeouts", action="store_true",
+                   help="retry queries that timed out or were skipped in an "
+                        "earlier run (by default they are not retried)")
+    g.add_argument("--no-preflight", action="store_true",
+                   help="don't type-check all queries before running them")
     g.add_argument("--keep-bqrs", action="store_true",
                    help="keep the raw .bqrs files next to the decoded CSVs")
     g.add_argument("--install-packs", action="store_true",

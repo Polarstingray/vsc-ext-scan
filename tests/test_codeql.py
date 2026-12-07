@@ -251,5 +251,64 @@ class DecodeTests(unittest.TestCase):
         self.assertEqual(n, 1)
 
 
+class FailureTests(unittest.TestCase):
+    def test_classify_failure(self):
+        self.assertEqual(cq.classify_failure("x\n[untrustide-scan] TIMED OUT after 1801s"),
+                         cq.FAIL_TIMEOUT)
+        self.assertEqual(cq.classify_failure(
+            "A fatal error occurred: Exit status 137 from command: [autobuild.sh]"),
+            cq.FAIL_OOM)
+        self.assertEqual(cq.classify_failure("java.lang.OutOfMemoryError: heap"), cq.FAIL_OOM)
+        self.assertEqual(cq.classify_failure("ERROR: could not resolve"), cq.FAIL_ERROR)
+        self.assertEqual(cq.classify_failure(None), cq.FAIL_ERROR)
+        self.assertFalse(cq.is_oom("exit code 1370"))
+
+    def test_default_ram(self):
+        with tempfile.NamedTemporaryFile("w", suffix="meminfo", delete=False) as f:
+            f.write("MemTotal:       12065204 kB\nMemFree: 1 kB\n")
+        try:
+            self.assertEqual(cq.default_ram_mb(meminfo=f.name), 8247)
+        finally:
+            os.unlink(f.name)
+        self.assertEqual(cq.default_ram_mb(meminfo="/nonexistent/meminfo"), 0)
+
+
+class CheckQueriesTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        d = Path(self.tmp.name)
+        self.good, self.bad = d / "good.ql", d / "bad.ql"
+        self.good.write_text("select 1")
+        self.bad.write_text("select ${x}")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_all_ok(self):
+        with mock.patch.object(cq, "_run", return_value=fake_run_result()) as run:
+            failed, _ = cq.check_queries("codeql", [self.good, self.bad],
+                                         additional_packs="/packs")
+        self.assertEqual(failed, set())
+        cmd = run.call_args[0][0]
+        self.assertEqual(cmd[:5], ["codeql", "query", "compile", "--check-only",
+                                   "--keep-going"])
+        self.assertIn("--additional-packs", cmd)
+        self.assertEqual(cmd[-2:], [str(self.good.resolve()), str(self.bad.resolve())])
+
+    def test_failed_queries_are_named(self):
+        out = ("Done [1/2] %s.\nERROR: token recognition error at: '$' (%s:1,8-9)\n"
+               "Failed [2/2] %s.\nERROR: Failed: The following 1 queries have errors:\n"
+               % (self.good, self.bad, self.bad))
+        with mock.patch.object(cq, "_run", return_value=fake_run_result(2, out)):
+            failed, text = cq.check_queries("codeql", [self.good, self.bad])
+        self.assertEqual(failed, {str(self.bad.resolve())})
+        self.assertIn("token recognition", text)
+
+    def test_unattributed_failure(self):
+        with mock.patch.object(cq, "_run", return_value=fake_run_result(2, "ERROR: no pack")):
+            failed, _ = cq.check_queries("codeql", [self.good])
+        self.assertIsNone(failed)
+
+
 if __name__ == "__main__":
     unittest.main()

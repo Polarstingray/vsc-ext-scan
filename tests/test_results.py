@@ -114,12 +114,13 @@ class CollectSummarizeTests(unittest.TestCase):
         summary_csv = self.dir / "summary.csv"
         totals_csv = self.dir / "query_totals.csv"
         res.summarize(counts, summary_csv, totals_csv,
-                      manifest_rows=self.manifest, queries=self.QUERIES)
+                      manifest_rows=self.manifest, queries=self.QUERIES,
+                      failures=res.collect_failures(self.dir / "raw"))
 
         summary = {r["extension_id"]: r for r in read_csv(summary_csv)}
         self.assertEqual(list(read_csv(summary_csv)[0]),
                          ["extension_id", "version", "install_count", "db_status"]
-                         + self.QUERIES + ["total_results"])
+                         + self.QUERIES + ["total_results", "queries_failed", "timeouts"])
         alpha = summary["pub.alpha"]
         self.assertEqual(alpha["db_status"], "ok")
         self.assertEqual(alpha["install_count"], "100")
@@ -135,10 +136,52 @@ class CollectSummarizeTests(unittest.TestCase):
         totals = {r["query"]: r for r in read_csv(totals_csv)}
         self.assertEqual(totals["dataflow/config-to-shell.ql"],
                          {"query": "dataflow/config-to-shell.ql", "extensions_run": "1",
-                          "extensions_with_hits": "1", "total_results": "2"})
+                          "extensions_with_hits": "1", "total_results": "2",
+                          "total_paths": "0", "timeouts": "0", "oom": "0",
+                          "compile_errors": "0", "errors": "0", "skipped": "0"})
+        self.assertEqual(totals["envVar-addons/envVar.ql"]["errors"], "1")
+        self.assertEqual(alpha["queries_failed"], "1")
+        self.assertEqual(alpha["timeouts"], "0")
         self.assertEqual(totals["terminal-addon/terminal-sendText.ql"]["extensions_run"], "2")
         self.assertEqual(totals["terminal-addon/terminal-sendText.ql"]["extensions_with_hits"], "1")
         self.assertEqual(totals["envVar-addons/envVar.ql"]["extensions_run"], "0")
+
+    def test_collect_merges_duplicate_paths(self):
+        write_csv(self.dir / "raw" / "pub.alpha@1.0.0" / "dataflow__config-to-shell.csv", [
+            ["call", "call__location", "col1"],
+            ["exec(cmd)", "/s/a.js:3:5:3:13", "shell"],
+            ["exec(cmd)", "/s/a.js:3:5:3:13", "shell"],
+            ["exec(cmd)", "/s/a.js:3:5:3:13", "shell"],
+            ["spawn(x)", "/s/b.js:7:1:7:9", "shell"],
+        ])
+        rows, counts = res.collect(self.dir / "raw")
+        self.assertEqual(counts["pub.alpha@1.0.0"]["dataflow/config-to-shell.ql"], 2)
+        shell = [r for r in rows if r["query"] == "dataflow/config-to-shell.ql"]
+        self.assertEqual([(r["location"], r["path_count"]) for r in shell],
+                         [("/s/a.js:3:5:3:13", 3), ("/s/b.js:7:1:7:9", 1)])
+
+    def test_failure_reasons(self):
+        b = self.dir / "raw" / "pub.beta@2.0.0"
+        res.write_failure_marker(b / "dataflow__config-to-shell.failed", "timeout", "log")
+        (b / "envVar-addons__envVar.failed").write_text(
+            "$ codeql query run\n[untrustide-scan] TIMED OUT after 1801s\n")
+        res.write_failure_marker(b / "dataflow__x.failed", "compile_error")
+        failures = res.collect_failures(self.dir / "raw")
+        self.assertEqual(failures["pub.alpha@1.0.0"], {"envVar-addons/envVar.ql": "error"})
+        self.assertEqual(failures["pub.beta@2.0.0"], {
+            "dataflow/config-to-shell.ql": "timeout",
+            "envVar-addons/envVar.ql": "timeout",  # legacy marker, from its text
+            "dataflow/x.ql": "compile_error",
+        })
+        _, counts = res.collect(self.dir / "raw")
+        summary, totals = res.summarize(counts, self.dir / "s.csv", self.dir / "t.csv",
+                                        manifest_rows=self.manifest, queries=self.QUERIES,
+                                        failures=failures)
+        beta = next(r for r in summary if r["extension_id"] == "pub.beta")
+        self.assertEqual((beta["queries_failed"], beta["timeouts"]), (2, 2))
+        by_q = {t["query"]: t for t in totals}
+        self.assertEqual(by_q["envVar-addons/envVar.ql"]["timeouts"], 1)
+        self.assertEqual(by_q["envVar-addons/envVar.ql"]["errors"], 1)
 
     def test_summarize_without_manifest(self):
         _, counts = res.collect(self.dir / "raw")
