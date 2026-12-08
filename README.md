@@ -71,6 +71,9 @@ python3 -m untrustide_scan <command> --help
 For a complete example run (scrape by several search terms, build, query),
 see [examples/targeted-scan.sh](examples/targeted-scan.sh). Its settings are environment
 variables, for example `QUERIES="terminal;clipboard" COUNT=5 bash examples/targeted-scan.sh`.
+To check your setup without downloading or building anything,
+[examples/sample-databases.sh](examples/sample-databases.sh) queries the databases that
+ship with UntrustIDE.
 
 ```bash
 export CODEQL=/path/to/codeql
@@ -91,11 +94,8 @@ python3 -m untrustide_scan scrape --count 100 --category "Programming Languages"
 python3 -m untrustide_scan scrape --count 50 --query "terminal" --max-installs 500000 \
     --skip-bundled --work-dir work-terminal
 
-# Run on the sample databases that come with UntrustIDE
-for db in "$UNTRUSTIDE_DIR"/sample-data/*/; do
-  python3 -m untrustide_scan local --work-dir work-samples --db "$db"
-done
-python3 -m untrustide_scan query --work-dir work-samples
+# Run on the sample databases that come with UntrustIDE (no download or build)
+bash examples/sample-databases.sh
 
 # Run on a folder of hand-written test files
 python3 -m untrustide_scan local --source path/to/my-test-ext --name test.malicious
