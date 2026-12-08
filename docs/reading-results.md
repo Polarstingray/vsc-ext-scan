@@ -30,7 +30,7 @@ Quick view, sorted by total hits:
 ```bash
 python3 - <<'EOF'
 import csv
-rows = list(csv.DictReader(open('work-overnight/results/summary.csv')))
+rows = list(csv.DictReader(open('work/results/summary.csv')))
 qs = [c for c in rows[0] if c.endswith('.ql')]
 for r in sorted(rows, key=lambda r: -int(r['total_results'] or 0)):
     hits = {q.split('/')[-1][:-3]: r[q] for q in qs if r[q] not in ('', '0')}
@@ -67,7 +67,7 @@ extension_id, version, query, query_category, result_index, message, location, d
 Pull the high-signal rows:
 
 ```bash
-grep -E 'untrusted-to-terminal|-to-shell|-to-eval|clipboard-to' work-overnight/results/results.csv
+grep -E 'untrusted-to-terminal|-to-shell|-to-eval|clipboard-to' work/results/results.csv
 ```
 
 ## 5\. Check a hit by hand

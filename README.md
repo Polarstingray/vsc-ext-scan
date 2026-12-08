@@ -66,6 +66,10 @@ python3 -m untrustide_scan <command> --help
 
 ### Examples
 
+For a complete example run (scrape by several search terms, build, query),
+see [examples/targeted-scan.sh](examples/targeted-scan.sh). Its settings are environment
+variables, for example `QUERIES="terminal;clipboard" COUNT=5 bash examples/targeted-scan.sh`.
+
 ```bash
 export CODEQL=/path/to/codeql
 
