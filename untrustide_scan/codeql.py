@@ -17,6 +17,7 @@ If JSON decoding fails we fall back to plain ``--format=csv`` output (no
 """
 
 import csv
+import glob
 import hashlib
 import json
 import os
@@ -28,8 +29,23 @@ import tempfile
 import time
 from pathlib import Path
 
-FALLBACK_CODEQL = ("/home/penguin/.vscode-server-insiders/data/User/globalStorage/"
-                   "github.vscode-codeql/distribution4/codeql/codeql")
+# Where the VS Code CodeQL extension keeps its bundled CLI: desktop VS Code
+# (Linux, macOS, Windows; stable and Insiders) and VS Code Server (remote/SSH).
+# The extension numbers its downloads distribution1, distribution2, ...
+_VSCODE_STORAGE_DIRS = [
+    "~/.vscode-server/data/User/globalStorage",
+    "~/.vscode-server-insiders/data/User/globalStorage",
+    "~/.config/Code/User/globalStorage",
+    "~/.config/Code - Insiders/User/globalStorage",
+    "~/Library/Application Support/Code/User/globalStorage",
+    "~/Library/Application Support/Code - Insiders/User/globalStorage",
+    "~/AppData/Roaming/Code/User/globalStorage",
+    "~/AppData/Roaming/Code - Insiders/User/globalStorage",
+]
+FALLBACK_CODEQL_GLOBS = [
+    os.path.join(d, "github.vscode-codeql", "distribution*", "codeql", exe)
+    for d in _VSCODE_STORAGE_DIRS for exe in ("codeql", "codeql.exe")
+]
 LOCATION_SUFFIX = "__location"
 SLUG_SEP = "__"
 
@@ -124,6 +140,17 @@ def _kill_group(proc):
 # locating the CLI
 # --------------------------------------------------------------------------
 
+def _vscode_codeql_candidates():
+    """CLIs bundled by the VS Code CodeQL extension, newest distribution first."""
+    def dist_number(path):
+        m = re.search(r"distribution(\d+)", path)
+        return int(m.group(1)) if m else -1
+    found = []
+    for pattern in FALLBACK_CODEQL_GLOBS:
+        found.extend(glob.glob(os.path.expanduser(pattern)))
+    return sorted(set(found), key=dist_number, reverse=True)
+
+
 def find_codeql(explicit=None):
     """Return the path of the codeql executable.
 
@@ -138,7 +165,8 @@ def find_codeql(explicit=None):
     on_path = shutil.which("codeql")
     if on_path:
         candidates.append(("PATH", on_path))
-    candidates.append(("fallback", FALLBACK_CODEQL))
+    for found in _vscode_codeql_candidates():
+        candidates.append(("fallback", found))
 
     for source, cand in candidates:
         path = os.path.expanduser(cand)
