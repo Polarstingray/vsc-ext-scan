@@ -8,3 +8,9 @@ claude-orch.toml
 
 # UntrustIDE is not shipped; clone it next to this repo or set $UNTRUSTIDE_DIR
 /UntrustIDE/
+
+# logs
+*.log
+
+# plotting tool
+examples/plot-results.py
