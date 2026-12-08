@@ -15,6 +15,7 @@
 #   COUNT           extensions kept per search term         (default: 8)
 #   MAX_INSTALLS    skip extensions with more installs      (default: 500000)
 #   RAM             MB of memory for CodeQL                 (default: 4000)
+#   DB_BUDGET       max seconds of query time per extension (default: 3600)
 #   CANARY_DB       a CodeQL database of a known-bad extension to include as a
 #                   sanity check, e.g. one built from formulahendry.code-runner
 #                   0.12.2, which should give 2 terminal-sendText hits (default: none)
@@ -27,6 +28,7 @@ QUERIES=${QUERIES:-"terminal;run code;linter;formatter;clipboard;server"}
 COUNT=${COUNT:-8}
 MAX_INSTALLS=${MAX_INSTALLS:-500000}
 RAM=${RAM:-4000}
+DB_BUDGET=${DB_BUDGET:-3600}
 STEP=${1:-all}
 
 case "$STEP" in all|scrape|build|query) ;; *)
@@ -49,7 +51,7 @@ if [ "$STEP" = all ] || [ "$STEP" = build ]; then
 fi
 
 if [ "$STEP" = all ] || [ "$STEP" = query ]; then
-  python3 -m untrustide_scan query --work-dir "$W" --ram "$RAM"
+  python3 -m untrustide_scan query --work-dir "$W" --ram "$RAM" --db-query-budget "$DB_BUDGET"
 fi
 
 echo "Done. Reports: $W/results/ (see docs/reading-results.md)"

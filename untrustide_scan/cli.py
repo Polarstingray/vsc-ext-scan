@@ -59,7 +59,8 @@ QUERY_HASH_SUFFIX = ".qhash"
 
 # Order in which query folders are run on each database: cheap source/sink
 # listings first, whole-program taint tracking last, so that the per-database
-# timeout budget (--max-timeouts) mostly cuts the expensive tail.
+# timeout budgets (--max-timeouts, --db-query-budget) mostly cut the
+# expensive tail.
 QUERY_RUN_ORDER = ["source-and-sink", "terminal-addon", "envVar-addons", "dataflow"]
 
 # UntrustIDE is not shipped with this tool.  Unless --untrustide-dir or
@@ -325,6 +326,10 @@ def _timeout(seconds):
     return seconds if seconds and seconds > 0 else None
 
 
+# Clock for the per-database query budget (patched in tests).
+_clock = time.monotonic
+
+
 def _ram(args):
     """--ram in MB: the given value, or 70% of physical memory if unset."""
     if args.ram is None:
@@ -546,8 +551,9 @@ def query_one(work, entry, prefix, codeql, queries, rels, args, additional,
     Queries in ``broken`` (resolved paths that failed the compile check) are
     not run.  Queries that timed out, or were skipped for the timeout budget,
     in an earlier run are not retried unless --retry-timeouts or --rerun.
-    After --max-timeouts timeouts on this database the remaining queries are
-    skipped.  ``fingerprints`` (from ``codeql.query_fingerprint``) are stored
+    After --max-timeouts timeouts on this database, or once the queries run
+    here have used --db-query-budget seconds, the remaining queries are
+    skipped; the query running when the budget ends gets a shorter timeout.  ``fingerprints`` (from ``codeql.query_fingerprint``) are stored
     next to each outcome; a query whose fingerprint changed is run again.
     Outcomes recorded before fingerprints existed are kept.
     """
@@ -557,6 +563,9 @@ def query_one(work, entry, prefix, codeql, queries, rels, args, additional,
     m = len(queries)
     done = failed = skipped = timeouts = 0
     budget = args.max_timeouts
+    db_budget = _timeout(args.db_query_budget)
+    start = _clock()
+    out_of_time = False
     for j in _run_order(rels):
         q, rel = queries[j], rels[j]
         slug = cq.query_slug(rel)
@@ -593,10 +602,24 @@ def query_one(work, entry, prefix, codeql, queries, rels, args, additional,
                                      "skipped after %d timeouts on this database\n"
                                      % timeouts)
             continue
+        query_timeout = _timeout(args.query_timeout)
+        if db_budget:
+            left = int(db_budget - (_clock() - start))
+            if left <= 0:
+                if not out_of_time:
+                    out_of_time = True
+                    warn("%s query budget of %ds used up; skipping its remaining "
+                         "queries (--db-query-budget)" % (prefix, db_budget))
+                failed += 1
+                res.write_failure_marker(marker, cq.FAIL_SKIPPED,
+                                         "skipped: the database's query budget of "
+                                         "%ds was used up\n" % db_budget)
+                continue
+            query_timeout = min(query_timeout or left, left)
         log("%s query %d/%d %s" % (prefix, j + 1, m, rel))
         try:
             ok, text = cq.run_query(codeql, q, db_dir, bqrs,
-                                    timeout=_timeout(args.query_timeout),
+                                    timeout=query_timeout,
                                     threads=args.threads,
                                     additional_packs=additional, log_path=qlog,
                                     ram=_ram(args))
@@ -736,6 +759,10 @@ def build_parser():
     g.add_argument("--max-timeouts", type=int, default=2, metavar="N",
                    help="after N query timeouts on one database, skip its "
                         "remaining queries, 0 = never (default: 2)")
+    g.add_argument("--db-query-budget", type=int, default=3600, metavar="SEC",
+                   help="max seconds of query time per database; once used up, "
+                        "its remaining queries are skipped, 0 = none "
+                        "(default: 3600)")
     g.add_argument("--retry-timeouts", action="store_true",
                    help="retry queries that timed out or were skipped in an "
                         "earlier run (by default they are not retried)")

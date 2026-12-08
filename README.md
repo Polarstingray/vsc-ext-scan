@@ -71,6 +71,8 @@ python3 -m untrustide_scan <command> --help
 For a complete example run (scrape by several search terms, build, query),
 see [examples/targeted-scan.sh](examples/targeted-scan.sh). Its settings are environment
 variables, for example `QUERIES="terminal;clipboard" COUNT=5 bash examples/targeted-scan.sh`.
+[examples/large-scan.sh](examples/large-scan.sh) is the same scan scaled up to about
+200 unique extensions (`TARGET`) across ten search terms. It takes about 2 days.
 To check your setup without downloading or building anything,
 [examples/sample-databases.sh](examples/sample-databases.sh) queries the databases that
 ship with UntrustIDE.
@@ -136,6 +138,11 @@ Useful options:
   that timed out or were skipped.
 - `--max-timeouts N`: after N query timeouts on one database, skip that database's
   remaining queries. The default is 2, and `0` never skips.
+- `--db-query-budget SEC`: total query time allowed per database. Once it is used
+  up, that database's remaining queries are recorded as `skipped`, and the query
+  running when it runs out is cut short as a `timeout`. This catches extensions
+  where every query is slow but none hits `--query-timeout`. The default is 3600,
+  and `0` turns it off.
 - `--retry-timeouts`: retry queries that timed out or were skipped in an earlier
   run. Without it they are left alone, so resuming a run doesn't spend the same
   hours again.
@@ -163,8 +170,9 @@ To keep failures cheap, the `query` step:
   recorded as `compile_error` instead of failing on every database.
 - **Runs cheap queries first.** On each database, `source-and-sink`, then
   `terminal-addon`, then `envVar-addons`, then `dataflow`. Databases run smallest first.
-- **Limits timeouts per database.** After `--max-timeouts` timeouts on one database,
-  its remaining queries are recorded as `skipped`.
+- **Limits time per database.** After `--max-timeouts` timeouts on one database,
+  or once it has used `--db-query-budget` seconds of query time, its remaining
+  queries are recorded as `skipped`. `summary.csv` counts them in its `skipped` column.
 - **Updates the reports after every database,** so you can look at them during a long run.
 
 A build killed for running out of memory (exit status 137) is retried once with one
