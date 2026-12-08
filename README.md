@@ -7,7 +7,7 @@
 3. runs the UntrustIDE queries (ours and the originals) on every database,
 4. writes the results to CSV files you can use for graphs and analysis.
 
-See [docs/next-steps.md](docs/next-steps.md) for why we need it.
+See [docs/reading-results.md](docs/reading-results.md) for how to read the results.
 
 ## Requirements
 
