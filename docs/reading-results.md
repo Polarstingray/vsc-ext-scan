@@ -22,7 +22,9 @@ Check these before you trust the numbers:
 `summary.csv` has one row per extension and one column per query, and each cell is the number of distinct hits.
 
 - **Blank** means the query failed or never ran. **`0`** means it ran and found nothing.
-- `timeouts` > 0 means the row is incomplete.
+- `timeouts` or `skipped` > 0 means the row is incomplete. `skipped` counts queries
+  that never ran because the database used up its time budget (`--max-timeouts`,
+  `--db-query-budget`).
 - `db_status` = `skipped` means the extension never got a database (filtered, no JS, etc.).
 
 Quick view, sorted by total hits:

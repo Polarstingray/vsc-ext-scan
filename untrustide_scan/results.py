@@ -280,7 +280,7 @@ def summarize(counts, summary_csv, totals_csv, manifest_rows=None, queries=None,
     query seen in ``counts``.
 
     ``failures``: as returned by ``collect_failures``; counted per reason in
-    the totals and per extension in ``queries_failed`` / ``timeouts``.
+    the totals and per extension in ``queries_failed`` / ``timeouts`` / ``skipped``.
     ``path_totals``: ``{query_rel: raw row count}`` for ``total_paths``.
 
     Per-query cells are the number of distinct results, or empty if the query
@@ -344,10 +344,13 @@ def summarize(counts, summary_csv, totals_csv, manifest_rows=None, queries=None,
         row["queries_failed"] = len(failed_here) if db_status == "ok" else ""
         row["timeouts"] = (sum(1 for q in failed_here if ext_failures[q] == FAIL_TIMEOUT)
                            if db_status == "ok" else "")
+        row["skipped"] = (sum(1 for q in failed_here if ext_failures[q] == FAIL_SKIPPED)
+                          if db_status == "ok" else "")
         summary_rows.append(row)
 
     columns = (["extension_id", "version", "install_count", "db_status"]
-               + queries + ["total_results", "queries_failed", "timeouts"])
+               + queries + ["total_results", "queries_failed", "timeouts",
+                            "skipped"])
     _write_csv(summary_csv, columns, summary_rows)
     totals_rows = [totals[q] for q in queries]
     _write_csv(totals_csv, TOTALS_COLUMNS, totals_rows)

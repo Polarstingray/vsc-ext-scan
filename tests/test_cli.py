@@ -378,6 +378,33 @@ class QueryTests(CliTestCase):
         self.assertEqual(sorted(c[0] for c in self.query_calls if c[1] == "db1"),
                          ["extra.ql", "send.ql", "x-to-shell.ql"])
 
+    def test_db_query_budget(self):
+        # Every query takes 1000s by the fake clock; none times out on its own.
+        now = [0]
+        timeouts = []
+
+        fast_query = self.fake_run_query
+
+        def slow_query(codeql, query, db_dir, out_bqrs, **kw):
+            timeouts.append(kw.get("timeout"))
+            now[0] += 1000
+            return fast_query(codeql, query, db_dir, out_bqrs, **kw)
+
+        self.fake_run_query = slow_query
+        with mock.patch.object(cli, "_clock", lambda: now[0]):
+            rc, out = self.run_query_cmd("--db-query-budget", "1500")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("--db-query-budget", out)
+        db1 = [c[0] for c in self.query_calls if c[1] == "db1"]
+        # send.ql uses 1000s, x-to-shell.ql gets the 500s left, extra.ql is skipped
+        self.assertEqual(db1, ["send.ql", "x-to-shell.ql"])
+        self.assertEqual(timeouts[:2], [1500, 500])
+        self.assertEqual(self.marker_reason("pub.one@1.0", "other__extra"), "skipped")
+        with open(Path(self.work) / "results" / "summary.csv", newline="") as f:
+            summary = {r["extension_id"]: r for r in csv.DictReader(f)}
+        self.assertEqual(summary["pub.one"]["skipped"], "1")
+        self.assertEqual(summary["pub.one"]["timeouts"], "0")
+
     def test_changed_query_is_rerun(self):
         self.run_query_cmd()
         self.query_calls.clear()

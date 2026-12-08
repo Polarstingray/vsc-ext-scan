@@ -120,7 +120,8 @@ class CollectSummarizeTests(unittest.TestCase):
         summary = {r["extension_id"]: r for r in read_csv(summary_csv)}
         self.assertEqual(list(read_csv(summary_csv)[0]),
                          ["extension_id", "version", "install_count", "db_status"]
-                         + self.QUERIES + ["total_results", "queries_failed", "timeouts"])
+                         + self.QUERIES + ["total_results", "queries_failed", "timeouts",
+                                          "skipped"])
         alpha = summary["pub.alpha"]
         self.assertEqual(alpha["db_status"], "ok")
         self.assertEqual(alpha["install_count"], "100")
