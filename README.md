@@ -71,6 +71,8 @@ python3 -m untrustide_scan <command> --help
 For a complete example run (scrape by several search terms, build, query),
 see [examples/targeted-scan.sh](examples/targeted-scan.sh). Its settings are environment
 variables, for example `QUERIES="terminal;clipboard" COUNT=5 bash examples/targeted-scan.sh`.
+[examples/large-scan.sh](examples/large-scan.sh) is the same scan scaled up to about
+200 unique extensions (`TARGET`) across ten search terms. It takes about 2 days.
 To check your setup without downloading or building anything,
 [examples/sample-databases.sh](examples/sample-databases.sh) queries the databases that
 ship with UntrustIDE.
