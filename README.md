@@ -41,11 +41,13 @@ A shell `alias codeql=...` **does not work**, instead Pick one:
 python3 -m untrustide_scan build --codeql /path/to/codeql
 
 # 2. or export it once (e.g. in ~/.bashrc, next to the alias)
-export CODEQL=/home/penguin/.vscode-server-insiders/data/User/globalStorage/github.vscode-codeql/distribution4/codeql/codeql
+export CODEQL=/path/to/codeql
 ```
 
-If you set neither, the tool tries `codeql` on `PATH` and then the VS Code
-extension's bundled CLI at the path above.
+If you set neither, the tool tries `codeql` on `PATH` and then the CLI bundled
+with the VS Code CodeQL extension, which it finds in the usual VS Code and VS Code
+Server folders (`.../globalStorage/github.vscode-codeql/distribution*/codeql/codeql`,
+newest first). If you have the extension installed, you usually don't need to set anything.
 
 ## Usage
 

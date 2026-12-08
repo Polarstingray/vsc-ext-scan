@@ -84,9 +84,25 @@ class FindCodeqlTests(unittest.TestCase):
         env = {k: v for k, v in os.environ.items() if k != "CODEQL"}
         with mock.patch.dict(os.environ, env, clear=True), \
                 mock.patch("shutil.which", return_value=None), \
-                mock.patch.object(cq, "FALLBACK_CODEQL", str(self.exe) + "-missing"):
+                mock.patch.object(cq, "FALLBACK_CODEQL_GLOBS", [str(self.exe) + "-missing*"]):
             with self.assertRaises(cq.CodeQLError):
                 cq.find_codeql()
+
+
+    def test_vscode_fallback_picks_newest_distribution(self):
+        root = Path(self.exe).parent / "storage"
+        for n in (1, 3, 12):
+            exe = root / ("distribution%d" % n) / "codeql" / "codeql"
+            exe.parent.mkdir(parents=True)
+            exe.write_text("#!/bin/sh\n")
+            exe.chmod(0o755)
+        env = {k: v for k, v in os.environ.items() if k != "CODEQL"}
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch("shutil.which", return_value=None), \
+                mock.patch.object(cq, "FALLBACK_CODEQL_GLOBS",
+                                  [str(root / "distribution*" / "codeql" / "codeql")]):
+            self.assertEqual(cq.find_codeql(),
+                             str(root / "distribution12" / "codeql" / "codeql"))
 
 
 class DatabaseTests(unittest.TestCase):
