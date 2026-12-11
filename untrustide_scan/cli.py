@@ -18,6 +18,8 @@ Work directory layout (default ``./work``)::
     results/results.csv             one row per query hit
     results/summary.csv             one row per extension, count per query
     results/query_totals.csv        one row per query
+    results/overview.csv            one row per extension, ranked, easy to read
+    results/hits.csv                one row per hit, relative paths, by severity
 
 Every step is resumable: finished work is detected and skipped.  A failure
 for one extension is recorded in the manifest and never aborts the run.
@@ -659,15 +661,29 @@ def write_reports(work, exts, rels, quiet=False):
     queries = set(rels)
     for per_ext in list(counts.values()) + list(failures.values()):
         queries.update(per_ext)
-    res.summarize(counts, work.results / "summary.csv",
-                  work.results / "query_totals.csv",
-                  manifest_rows=exts, queries=sorted(queries),
-                  failures=failures, path_totals=path_totals)
+    summary_rows, _ = res.summarize(
+        counts, work.results / "summary.csv", work.results / "query_totals.csv",
+        manifest_rows=exts, queries=sorted(queries),
+        failures=failures, path_totals=path_totals)
+    res.write_readable(rows, summary_rows, work.results / "hits.csv",
+                       work.results / "overview.csv")
     if quiet:
         return
     log("Wrote %d result row(s) to %s" % (len(rows), work.results / "results.csv"))
     log("Summary: %s, totals: %s" % (work.results / "summary.csv",
                                      work.results / "query_totals.csv"))
+    log("Readable: %s, %s" % (work.results / "overview.csv",
+                              work.results / "hits.csv"))
+
+
+def cmd_report(args):
+    """Rebuild every report from raw/ without running anything."""
+    work = Work(args.work_dir)
+    if not work.raw.is_dir():
+        warn("no raw/ folder in %s" % work.root)
+        return 1
+    write_reports(work, work.load(), [])
+    return 0
 
 
 # --------------------------------------------------------------------------
@@ -817,6 +833,13 @@ def build_parser():
                                    "db_ok, then write results.csv, summary.csv and "
                                    "query_totals.csv.")
     p.set_defaults(func=cmd_query)
+
+    p = sub.add_parser("report", parents=[common],
+                       help="rebuild the CSV reports from raw/ (runs nothing)",
+                       description="Rebuild results.csv, summary.csv, "
+                                   "query_totals.csv, overview.csv and hits.csv "
+                                   "from the per-query output under raw/.")
+    p.set_defaults(func=cmd_report)
 
     p = sub.add_parser("run", parents=[common, codeql_opts, scrape_opts,
                                        build_opts, query_opts],

@@ -192,3 +192,52 @@ class CollectSummarizeTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReadableReportTests(unittest.TestCase):
+    def test_split_location_relative(self):
+        loc = "/w/src/pub.a@1.0/extension/out/x.js:12:3:12:9"
+        self.assertEqual(res.split_location(loc, "pub.a@1.0"), ("out/x.js", "12", "3"))
+        self.assertEqual(res.split_location("/o/y.js:5", "pub.a@1.0"), ("/o/y.js", "5", ""))
+        self.assertEqual(res.split_location("", None), ("", "", ""))
+
+    def test_parse_details_keeps_semicolons_in_values(self):
+        d = res.parse_details("source=a; b; source__location=/x.js:1:1:1:2; kind=k")
+        self.assertEqual(d["source"], "a; b")
+        self.assertEqual(d["source__location"], "/x.js:1:1:1:2")
+        self.assertEqual(d["kind"], "k")
+
+    def test_severity(self):
+        self.assertEqual(res.severity_of("dataflow/config-to-shell.ql"), "high")
+        self.assertEqual(res.severity_of("terminal-addon/terminal-sendText.ql"), "medium")
+        self.assertEqual(res.severity_of("source-and-sink/file-read.ql"), "low")
+        self.assertEqual(res.severity_of("child-process-addon/untrusted-to-child-process.ql"), "high")
+        self.assertEqual(res.severity_of("cmdExec-addon/untrusted-to-execute-command.ql"), "high")
+        self.assertEqual(res.severity_of("child-process-addon/child-process-sinks.ql"), "medium")
+
+    def test_hits_and_overview(self):
+        def row(ext, q, line):
+            return {"extension_id": ext, "version": "1", "query": q,
+                    "query_category": "", "result_index": 0, "message": "m",
+                    "location": "/w/src/%s@1/extension/a.js:%d:1:%d:2" % (ext, line, line),
+                    "details": "source=s; source__location=/w/src/%s@1/extension/b.js:3:1:3:2" % ext,
+                    "path_count": 1}
+        rows = [row("p.low", "source-and-sink/file-read.ql", 1),
+                row("p.hi", "dataflow/config-to-shell.ql", 7),
+                row("p.hi", "source-and-sink/file-read.ql", 2)]
+        hits = res.hit_rows(rows)
+        self.assertEqual([h["severity"] for h in hits], ["high", "low", "low"])
+        self.assertEqual((hits[0]["file"], hits[0]["line"], hits[0]["source_file"],
+                          hits[0]["source_line"]), ("a.js", "7", "b.js", "3"))
+        summary = [{"extension_id": e, "version": "1", "install_count": 5,
+                    "db_status": "ok", "timeouts": 1 if e == "p.low" else 0,
+                    "skipped": 0} for e in ("p.low", "p.hi")]
+        ov = res.overview_rows(rows, summary)
+        self.assertEqual([o["extension_id"] for o in ov], ["p.hi", "p.low"])
+        self.assertEqual((ov[0]["high"], ov[0]["low"]), (1, 1))
+        self.assertEqual(ov[0]["top_hits"], "config-to-shell x1; file-read x1")
+        self.assertEqual((ov[0]["incomplete"], ov[1]["incomplete"]), ("", "yes"))
+
+
+if __name__ == "__main__":
+    unittest.main()

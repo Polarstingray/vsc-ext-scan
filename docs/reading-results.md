@@ -17,6 +17,21 @@ Check these before you trust the numbers:
 - **`manifest.csv`, `status` column.** Only `db_ok` extensions were queried. `filtered`  
     (bundled or minified), `no_js` and `db_failed` ones were not. The `error` column says why.
 
+## Spreadsheet-friendly files
+
+Open these two in Sheets or Numbers first. `summary.csv` and `results.csv` hold the same
+data in the full, wide form that the charts use.
+
+- **`overview.csv`**: one row per extension, most severe first. `high`, `medium` and `low`
+  are hit counts per tier (see section 3), `top_hits` lists the three most severe queries
+  with counts, and `incomplete` = `yes` means timeouts or skipped queries.
+- **`hits.csv`**: one row per hit, sorted by `severity`. `file`, `line` and `col` are
+  relative to the extension folder (`abs_path` has the full path), and `source` /
+  `source_file` / `source_line` say where untrusted data comes from.
+
+To rebuild them (and all other reports) from `raw/` without running anything:
+`python3 -m untrustide_scan report --work-dir DIR`.
+
 ## 2\. Find the interesting extensions: `summary.csv`
 
 `summary.csv` has one row per extension and one column per query, and each cell is the number of distinct hits.
@@ -46,8 +61,8 @@ A high `total_results` does not by itself mean an extension is risky. Rank hits 
 
 | Signal | Queries | Meaning |
 | --- | --- | --- |
-| **High** | `terminal-addon/untrusted-to-terminal`, `dataflow/*-to-shell`, `dataflow/*-to-eval`, `clipboard-addon/*`, `envVar-addons/envVar-to-network` | Source-to-sink **flow**: untrusted data (a setting, file, network response, env var) reaches a dangerous call. Check every one. |
-| **Medium** | `dataflow/*-to-fileWrite`, `dataflow/filter-file-write/*`, `envVar-addons/envVar-to-fileWrite`, `terminal-addon/terminal-sendText`, `source-and-sink/eval`, `source-and-sink/shell` | A dangerous call exists, or data flows into a file write. Worth a look, often harmless. |
+| **High** | `terminal-addon/untrusted-to-terminal`, `child-process-addon/untrusted-to-child-process`, `cmdExec-addon/untrusted-to-execute-command`, `dataflow/*-to-shell`, `dataflow/*-to-eval`, `clipboard-addon/*`, `envVar-addons/envVar-to-network` | Source-to-sink **flow**: untrusted data (a setting, file, network response, env var) reaches a dangerous call. Check every one. |
+| **Medium** | `dataflow/*-to-fileWrite`, `dataflow/filter-file-write/*`, `envVar-addons/envVar-to-fileWrite`, `terminal-addon/terminal-sendText`, `source-and-sink/eval`, `source-and-sink/shell`, `child-process-addon/child-process-sinks` | A dangerous call exists, or data flows into a file write. Worth a look, often harmless. |
 | **Low** | `source-and-sink/workspace-setting-api`, `dataflow/vscode-getConfiguration-node`, `source-and-sink/file-read`, `filewrite`, `insecure-url`, `envVar` | Only says the extension *uses* an API. Useful for context, not a finding. |
 
 ## 4\. Look at a single hit: `results.csv`
