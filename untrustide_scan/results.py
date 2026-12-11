@@ -15,9 +15,14 @@ Outputs:
                       of a query; ``path_count`` is how many raw rows it stood for
     summary.csv       one row per extension, one count column per query
     query_totals.csv  one row per query, with failure counts by reason
+    hits.csv          results.csv made easy to read in a spreadsheet: severity,
+                      short query name, relative file / line / col, source
+    overview.csv      one row per extension, ranked by severity, with hit
+                      counts per tier and a short list of the top hits
 """
 
 import csv
+import fnmatch
 import re
 from pathlib import Path
 
@@ -36,6 +41,28 @@ _REASON_COLUMNS = {FAIL_TIMEOUT: "timeouts", FAIL_OOM: "oom",
                    FAIL_SKIPPED: "skipped"}
 FAILED_MARKER_SUFFIX = ".failed"
 _REASON_PREFIX = "reason: "
+
+HITS_COLUMNS = ["severity", "extension_id", "version", "query", "message", "file",
+                "line", "col", "source", "source_file", "source_line", "path_count",
+                "abs_path"]
+OVERVIEW_COLUMNS = ["extension_id", "version", "install_count", "db_status", "high",
+                    "medium", "low", "top_hits", "incomplete"]
+
+# Signal tiers: the table in docs/reading-results.md.  First match wins;
+# queries that match nothing are "low" (they only report that an API is used).
+SEVERITIES = ("high", "medium", "low")
+TIER_PATTERNS = {
+    "high": ["terminal-addon/untrusted-to-terminal.ql",
+             "child-process-addon/untrusted-to-child-process.ql",
+             "cmdExec-addon/untrusted-to-execute-command.ql",
+             "dataflow/*-to-shell.ql", "dataflow/*-to-eval.ql", "clipboard-addon/*",
+             "envVar-addons/envVar-to-network.ql"],
+    "medium": ["dataflow/*-to-fileWrite.ql", "dataflow/filter-file-write/*",
+               "envVar-addons/envVar-to-fileWrite.ql",
+               "terminal-addon/terminal-sendText.ql",
+               "source-and-sink/eval.ql", "source-and-sink/shell.ql",
+               "child-process-addon/child-process-sinks.ql"],
+}
 
 # "/abs/file.js:1:2:3:4" or "file:///abs/file.js:1:2" inside fallback CSV cells.
 _LOC_RE = re.compile(r"((?:file:)?/[^\s:,;\"']+):(\d+)(?::(\d+))?(?::(\d+):(\d+))?")
@@ -355,3 +382,107 @@ def summarize(counts, summary_csv, totals_csv, manifest_rows=None, queries=None,
     totals_rows = [totals[q] for q in queries]
     _write_csv(totals_csv, TOTALS_COLUMNS, totals_rows)
     return summary_rows, totals_rows
+
+
+# --------------------------------------------------------------------------
+# spreadsheet-friendly reports: hits.csv and overview.csv
+# --------------------------------------------------------------------------
+
+def severity_of(query_rel):
+    """``high``, ``medium`` or ``low`` for a query relpath."""
+    for tier in ("high", "medium"):
+        if any(fnmatch.fnmatch(query_rel, p) for p in TIER_PATTERNS[tier]):
+            return tier
+    return "low"
+
+
+def short_query(query_rel):
+    """``dataflow/config-to-shell.ql`` -> ``config-to-shell``."""
+    return query_rel.rsplit("/", 1)[-1][:-3] if query_rel.endswith(".ql") \
+        else query_rel.rsplit("/", 1)[-1]
+
+
+def split_location(location, ext_dir=None):
+    """``(file, line, col)`` of ``/path/f.js:L:C:L2:C2``.  ``file`` is made
+    relative to the extension's folder when it lives under ``<ext_dir>/``."""
+    m = re.match(r"^(.*?):(\d+)(?::(\d+))?(?::\d+:\d+)?$", location or "")
+    if not m:
+        return location or "", "", ""
+    path, line, col = m.group(1), m.group(2), m.group(3) or ""
+    if ext_dir:
+        marker = "/" + ext_dir + "/"
+        i = path.rfind(marker)
+        if i >= 0:
+            path = path[i + len(marker):]
+            if path.startswith("extension/"):
+                path = path[len("extension/"):]
+    return path, line, col
+
+
+_DETAIL_KEY_RE = re.compile(r"(?:^|; )([A-Za-z_][A-Za-z0-9_]*)=")
+
+
+def parse_details(details):
+    """``"a=1; b=x; y"`` -> ``{"a": "1", "b": "x; y"}``.  Values may contain
+    ``"; "``, so only text before a ``key=`` marks the end of a value."""
+    keys = list(_DETAIL_KEY_RE.finditer(details or ""))
+    out = {}
+    for i, k in enumerate(keys):
+        end = keys[i + 1].start() if i + 1 < len(keys) else len(details)
+        out.setdefault(k.group(1), details[k.end():end])
+    return out
+
+
+def hit_rows(rows):
+    """Readable version of ``collect``'s rows, most severe first."""
+    out = []
+    for r in rows:
+        ext_dir = ext_dir_name(r["extension_id"], r["version"])
+        f, line, col = split_location(r["location"], ext_dir)
+        d = parse_details(r["details"])
+        sf, sl, _ = split_location(d.get("source__location", ""), ext_dir)
+        out.append({
+            "severity": severity_of(r["query"]),
+            "extension_id": r["extension_id"], "version": r["version"],
+            "query": short_query(r["query"]), "message": r["message"],
+            "file": f, "line": line, "col": col,
+            "source": d.get("source", ""), "source_file": sf, "source_line": sl,
+            "path_count": r["path_count"], "abs_path": r["location"],
+        })
+    out.sort(key=lambda h: (SEVERITIES.index(h["severity"]), h["extension_id"],
+                            h["query"], h["file"], int(h["line"] or 0)))
+    return out
+
+
+def overview_rows(rows, summary_rows):
+    """One row per extension: hits per tier, the top hits, and whether the
+    row is incomplete.  Most severe extensions first."""
+    per_ext = {}
+    for r in rows:
+        key = (r["extension_id"], r["version"])
+        q = per_ext.setdefault(key, {})
+        q[r["query"]] = q.get(r["query"], 0) + 1
+    out = []
+    for s in summary_rows:
+        queries = per_ext.get((s["extension_id"], s["version"]), {})
+        tiers = {t: 0 for t in SEVERITIES}
+        for q, n in queries.items():
+            tiers[severity_of(q)] += n
+        ranked = sorted(queries.items(), key=lambda kv: (
+            SEVERITIES.index(severity_of(kv[0])), -kv[1], kv[0]))
+        top = "; ".join("%s x%d" % (short_query(q), n) for q, n in ranked[:3])
+        incomplete = s["db_status"] == "ok" and bool(
+            int(s["timeouts"] or 0) or int(s["skipped"] or 0))
+        out.append({"extension_id": s["extension_id"], "version": s["version"],
+                    "install_count": s["install_count"],
+                    "db_status": s["db_status"], "high": tiers["high"],
+                    "medium": tiers["medium"], "low": tiers["low"],
+                    "top_hits": top, "incomplete": "yes" if incomplete else ""})
+    out.sort(key=lambda o: (-o["high"], -o["medium"], -o["low"], o["extension_id"]))
+    return out
+
+
+def write_readable(rows, summary_rows, hits_csv, overview_csv):
+    """Write ``hits.csv`` and ``overview.csv``."""
+    _write_csv(hits_csv, HITS_COLUMNS, hit_rows(rows))
+    _write_csv(overview_csv, OVERVIEW_COLUMNS, overview_rows(rows, summary_rows))

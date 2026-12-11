@@ -64,6 +64,7 @@ python3 -m untrustide_scan <command> --help
 | `local`  | Adds a source folder you already have (`--source DIR`) or a finished CodeQL database (`--db DIR`) to the manifest. |
 | `build`  | Creates a CodeQL database for every manifest entry with status `ok`. |
 | `query`  | Runs every query on every database with status `db_ok`, then writes the reports. |
+| `report` | Rebuilds all CSV reports from the existing `raw/` output without running anything. |
 | `run`    | Runs `scrape`, `build` and `query` in that order. It accepts all of their options. |
 
 ### Examples
